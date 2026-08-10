@@ -132,6 +132,74 @@ TEST_F(ClientMetricsTest, ClientMetricsSummaryTest) {
     std::cout << "Full Client Metrics Summary:\n" << summary << std::endl;
 }
 
+TEST_F(ClientMetricsTest, GdsTransferMetricsUseBoundedLabels) {
+    ClientMetric metrics;
+    metrics.gds_transfer_metric.Observe(GdsTransferOperation::kWrite, true,
+                                        4096, 250);
+    metrics.gds_transfer_metric.Observe(GdsTransferOperation::kRead, false,
+                                        8192, 500);
+
+    const std::array<std::string, 2> write_success = {"WRITE", "success"};
+    const std::array<std::string, 2> read_failure = {"READ", "failure"};
+    EXPECT_EQ(metrics.gds_transfer_metric.operation_count.value(write_success),
+              1);
+    EXPECT_EQ(metrics.gds_transfer_metric.operation_bytes.value(write_success),
+              4096);
+    EXPECT_EQ(metrics.gds_transfer_metric.operation_count.value(read_failure),
+              1);
+    EXPECT_EQ(metrics.gds_transfer_metric.operation_bytes.value(read_failure),
+              8192);
+
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_NE(serialized.find("mooncake_gds_ssd_transfer_operations_total"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("operation=\"WRITE\""), std::string::npos);
+    EXPECT_NE(serialized.find("result=\"failure\""), std::string::npos);
+    EXPECT_NE(serialized.find("replica_type=\"GDS_SSD\""),
+              std::string::npos);
+    EXPECT_NE(serialized.find("transport=\"GDS\""), std::string::npos);
+    EXPECT_EQ(serialized.find("segment_uri"), std::string::npos);
+}
+
+TEST_F(ClientMetricsTest, BatchGetLookupMetricsAreLosslessAndBounded) {
+    ClientMetric metrics;
+    BatchGetLookupObservation observation{
+        .calls = 1,
+        .requested_keys = 4,
+        .metadata_hit_keys = 3,
+        .metadata_miss_keys = 1,
+        .available_memory_keys = 2,
+        .available_gds_keys = 2,
+        .selected_memory_keys = 1,
+        .selected_gds_keys = 1,
+        .selected_local_keys = 1,
+        .skipped_gds_due_memory_keys = 1,
+        .gds_submit_attempt_keys = 1,
+    };
+    metrics.ObserveBatchGetLookup(observation);
+
+    EXPECT_EQ(metrics.batch_get_lookup_metric.calls.value(), 1);
+    EXPECT_EQ(metrics.batch_get_lookup_metric.requested_keys.value(), 4);
+    EXPECT_EQ(metrics.batch_get_lookup_metric.available_gds_keys.value(), 2);
+    EXPECT_EQ(metrics.batch_get_lookup_metric.selected_gds_keys.value(), 1);
+    EXPECT_EQ(
+        metrics.batch_get_lookup_metric.skipped_gds_due_memory_keys.value(),
+        1);
+
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_NE(serialized.find("mooncake_batch_get_calls_total"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_batch_get_requested_keys_total"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_batch_get_selected_gds_keys_total"),
+              std::string::npos);
+    EXPECT_EQ(serialized.find("segment_uri"), std::string::npos);
+    EXPECT_EQ(serialized.find("object_key"), std::string::npos);
+    EXPECT_EQ(serialized.find("route="), std::string::npos);
+}
+
 TEST_F(ClientMetricsTest, ByteFormattingTest) {
     TransferMetric metrics;
 

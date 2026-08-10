@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -56,6 +57,18 @@ TEST_F(MasterMetricsTest, InitialStatusTest) {
     ASSERT_EQ(metrics.get_allocated_file_size(), 0);
     ASSERT_EQ(metrics.get_total_file_capacity(), 0);
     ASSERT_DOUBLE_EQ(metrics.get_global_file_used_ratio(), 0.0);
+
+    // GDS SSD Storage Metrics
+    ASSERT_EQ(metrics.get_allocated_gds_size(), 0);
+    ASSERT_EQ(metrics.get_gds_used_size(), 0);
+    ASSERT_EQ(metrics.get_gds_pending_size(), 0);
+    ASSERT_EQ(metrics.get_total_gds_capacity(), 0);
+    ASSERT_DOUBLE_EQ(metrics.get_global_gds_used_ratio(), 0.0);
+    ASSERT_EQ(metrics.get_gds_allocation_success(), 0);
+    ASSERT_EQ(metrics.get_gds_allocation_failure(
+                  MasterMetricManager::GdsSsdAllocationFailureReason::
+                      INVALID_REQUEST),
+              0);
 
     // Key/Value Metrics
     ASSERT_EQ(metrics.get_key_count(), 0);
@@ -132,6 +145,102 @@ TEST_F(MasterMetricsTest, InitialStatusTest) {
     ASSERT_EQ(metrics.get_put_start_discard_cnt(), 0);
     ASSERT_EQ(metrics.get_put_start_release_cnt(), 0);
     ASSERT_EQ(metrics.get_put_start_discarded_staging_size(), 0);
+}
+
+TEST_F(MasterMetricsTest, GdsSsdStorageMetricsTest) {
+    auto& metrics = MasterMetricManager::instance();
+    using FailureReason =
+        MasterMetricManager::GdsSsdAllocationFailureReason;
+    const std::string segment_name = "gds_metrics_segment";
+    constexpr int64_t kCapacity = 64 * 1024;
+    constexpr int64_t kAllocated = 16 * 1024;
+    constexpr int64_t kUsed = 12 * 1024;
+    constexpr int64_t kPending = kAllocated - kUsed;
+
+    const int64_t base_allocated = metrics.get_allocated_gds_size();
+    const int64_t base_used = metrics.get_gds_used_size();
+    const int64_t base_pending = metrics.get_gds_pending_size();
+    const int64_t base_capacity = metrics.get_total_gds_capacity();
+    const int64_t base_allocation_success =
+        metrics.get_gds_allocation_success();
+    const int64_t base_capacity_failure =
+        metrics.get_gds_allocation_failure(FailureReason::CAPACITY);
+    ASSERT_EQ(metrics.get_segment_allocated_gds_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_gds_used_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_gds_pending_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_total_gds_capacity(segment_name), 0);
+    ASSERT_DOUBLE_EQ(metrics.get_segment_gds_used_ratio(segment_name), 0.0);
+
+    metrics.inc_total_gds_capacity(segment_name, kCapacity);
+    metrics.inc_allocated_gds_size(segment_name, kAllocated);
+    metrics.inc_gds_used_size(segment_name, kUsed);
+    metrics.inc_gds_pending_size(segment_name, kPending);
+    metrics.inc_gds_allocation_success();
+    metrics.inc_gds_allocation_failure(FailureReason::CAPACITY);
+
+    ASSERT_EQ(metrics.get_allocated_gds_size(), base_allocated + kAllocated);
+    ASSERT_EQ(metrics.get_gds_used_size(), base_used + kUsed);
+    ASSERT_EQ(metrics.get_gds_pending_size(), base_pending + kPending);
+    ASSERT_EQ(metrics.get_total_gds_capacity(), base_capacity + kCapacity);
+    ASSERT_EQ(metrics.get_gds_allocation_success(),
+              base_allocation_success + 1);
+    ASSERT_EQ(metrics.get_gds_allocation_failure(FailureReason::CAPACITY),
+              base_capacity_failure + 1);
+    ASSERT_EQ(metrics.get_segment_allocated_gds_size(segment_name),
+              kAllocated);
+    ASSERT_EQ(metrics.get_segment_gds_used_size(segment_name), kUsed);
+    ASSERT_EQ(metrics.get_segment_gds_pending_size(segment_name), kPending);
+    ASSERT_EQ(metrics.get_segment_total_gds_capacity(segment_name), kCapacity);
+    ASSERT_DOUBLE_EQ(metrics.get_segment_gds_used_ratio(segment_name),
+                     static_cast<double>(kAllocated) /
+                         static_cast<double>(kCapacity));
+
+    const double expected_global_ratio =
+        static_cast<double>(base_allocated + kAllocated) /
+        static_cast<double>(base_capacity + kCapacity);
+    ASSERT_DOUBLE_EQ(metrics.get_global_gds_used_ratio(),
+                     expected_global_ratio);
+
+    const auto serialized = metrics.serialize_metrics();
+    ASSERT_NE(serialized.find("master_gds_ssd_allocated_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("master_gds_ssd_used_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("master_gds_ssd_pending_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("master_gds_ssd_total_capacity_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("gds_ssd_segment_allocated_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("gds_ssd_segment_used_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("gds_ssd_segment_pending_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("gds_ssd_segment_total_capacity_bytes"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("master_gds_ssd_allocation_success_total"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("master_gds_ssd_allocation_failure_total"),
+              std::string::npos);
+    ASSERT_NE(serialized.find("reason=\"capacity\""), std::string::npos);
+
+    const auto summary = metrics.get_summary_string();
+    ASSERT_NE(summary.find("GDS SSD: "), std::string::npos);
+    ASSERT_EQ(summary.find("GDS SSD: used"), std::string::npos);
+
+    metrics.dec_gds_pending_size(segment_name, kPending);
+    metrics.dec_gds_used_size(segment_name, kUsed);
+    metrics.dec_allocated_gds_size(segment_name, kAllocated);
+    metrics.dec_total_gds_capacity(segment_name, kCapacity);
+
+    ASSERT_EQ(metrics.get_allocated_gds_size(), base_allocated);
+    ASSERT_EQ(metrics.get_gds_used_size(), base_used);
+    ASSERT_EQ(metrics.get_gds_pending_size(), base_pending);
+    ASSERT_EQ(metrics.get_total_gds_capacity(), base_capacity);
+    ASSERT_EQ(metrics.get_segment_allocated_gds_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_gds_used_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_gds_pending_size(segment_name), 0);
+    ASSERT_EQ(metrics.get_segment_total_gds_capacity(segment_name), 0);
 }
 
 TEST_F(MasterMetricsTest, BasicRequestTest) {
@@ -217,7 +326,7 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     ASSERT_EQ(metrics.get_exist_key_failures(), 0);
 
     // Test GetReplicaList request
-    auto get_replica_result = service_.GetReplicaList(key, "default");
+    auto get_replica_result = service_.GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_replica_result.has_value());
     ASSERT_EQ(metrics.get_get_replica_list_requests(), 1);
     ASSERT_EQ(metrics.get_get_replica_list_failures(), 0);
@@ -369,7 +478,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     ASSERT_EQ(stats_dict[CacheHitStat::MEMORY_HITS], base_memory_hits);
     ASSERT_EQ(stats_dict[CacheHitStat::MEMORY_TOTAL], base_memory_total + 1);
 
-    auto get_replica_result = service_.GetReplicaList(key, "default");
+    auto get_replica_result = service_.GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_replica_result.has_value());
     stats_dict = metrics.calculate_cache_stats();
     expect_aliases(stats_dict);
@@ -387,7 +496,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
                                 stats_dict[CacheHitStat::MEMORY_HITS]) +
                1);
     for (int64_t i = 0; i < extra_gets; ++i) {
-        get_replica_result = service_.GetReplicaList(key, "default");
+        get_replica_result = service_.GetReplicaList(client_id, key, "default");
         ASSERT_TRUE(get_replica_result.has_value());
     }
     stats_dict = metrics.calculate_cache_stats();
@@ -532,7 +641,8 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 0);
 
     // Test BatchGetReplicaList request (should all fail)
-    auto batch_get_replica_result = service_.BatchGetReplicaList(keys);
+    auto batch_get_replica_result =
+        service_.BatchGetReplicaList(client_id, keys, "default");
     ASSERT_EQ(batch_get_replica_result.size(), 3);
     ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 1);
     ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
@@ -559,13 +669,24 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
 
     // Test BatchGetReplicaList again (should all succeed now)
-    auto batch_get_replica_result2 = service_.BatchGetReplicaList(keys);
+    const int64_t mem_hit_bytes_before_batch_refresh =
+        metrics.get_mem_cache_hit_bytes();
+    auto batch_get_replica_result2 =
+        service_.BatchGetReplicaList(client_id, keys, "default");
     ASSERT_EQ(batch_get_replica_result2.size(), 3);
     ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 2);
     ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
     ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
     ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 6);
     ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 3);
+    EXPECT_EQ(
+        metrics.get_mem_cache_hit_bytes() -
+            mem_hit_bytes_before_batch_refresh,
+        static_cast<int64_t>(
+            std::accumulate(value_lengths.begin(), value_lengths.end(),
+                            uint64_t{0})))
+        << "BatchGetReplicaList lease refresh also changes cache-hit "
+           "metrics and must be accounted for by any experiment";
 
     // Test BatchPutRevoke request (should all fail)
     auto batch_put_revoke_result = service_.BatchPutRevoke(client_id, keys);
@@ -579,7 +700,8 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     // Test partial success
     keys.push_back("test_key4");
     value_lengths.push_back(512);
-    auto batch_get_replica_result3 = service_.BatchGetReplicaList(keys);
+    auto batch_get_replica_result3 =
+        service_.BatchGetReplicaList(client_id, keys, "default");
     ASSERT_EQ(batch_get_replica_result3.size(), 4);
     ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 3);
     ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 1);
@@ -912,7 +1034,7 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
               base_ssd_total + 1);
 
     // GetReplicaList should hit LOCAL_DISK, incrementing SSD hit counters.
-    auto get_result = service_.GetReplicaList(ssd_only_key, "default");
+    auto get_result = service_.GetReplicaList(client_id, ssd_only_key, "default");
     ASSERT_TRUE(get_result.has_value());
 
     stats = metrics.calculate_cache_stats();

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <string>
@@ -46,6 +47,11 @@ struct Capabilities {
 
 class Transport {
    public:
+    struct RuntimeQueuePlan {
+        size_t physical_ios{1};
+        size_t physical_bytes{0};
+    };
+
     struct SubBatch {
         SubBatch() : device_mask(~0ULL) {}
         virtual ~SubBatch() {}
@@ -145,6 +151,42 @@ class Transport {
     }
 
     virtual const char *getName() const { return "<generic>"; }
+
+    // Side-effect-free physical work estimate used by runtime admission.
+    // Transports that split a logical request must override this so the
+    // runtime reserves the same number of physical slots that submit will
+    // consume.
+    virtual Status planRuntimeQueueRequest(const Request &request,
+                                           RuntimeQueuePlan &plan) {
+        plan.physical_ios = 1;
+        plan.physical_bytes = request.length;
+        return Status::OK();
+    }
+
+    // Optional transport-side cap for the runtime queue's directional
+    // dispatch window. Most transports do not need a second concurrency
+    // controller, so the default leaves the runtime-configured window
+    // unchanged.
+    virtual size_t runtimeQueueDispatchLimit(Request::OpCode opcode) const {
+        (void)opcode;
+        return std::numeric_limits<size_t>::max();
+    }
+
+    virtual Status setRuntimeQueueContendedWriteLimit(size_t tokens) {
+        (void)tokens;
+        return Status::OK();
+    }
+
+    // Publish owners that are still waiting outside a transport's dispatch
+    // window. The default is a no-op because only transports with their own
+    // adaptive controller need this cross-layer backlog signal.
+    virtual void updateRuntimeQueueDepth(
+        size_t queued_reads, size_t queued_writes,
+        size_t reserved_read_tokens) {
+        (void)queued_reads;
+        (void)queued_writes;
+        (void)reserved_read_tokens;
+    }
 
    protected:
     Capabilities caps;

@@ -20,12 +20,36 @@ target_include_directories(metrics_config_loader_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME metrics_config_loader_test COMMAND metrics_config_loader_test)
 
-add_executable(admission_queue_test admission_queue_test.cpp
-                                    ../src/runtime/admission_queue.cpp)
+add_executable(
+  admission_queue_test
+  admission_queue_test.cpp
+  ../src/runtime/admission_queue.cpp
+  ../src/runtime/gds_operation_scheduler.cpp)
 target_link_libraries(admission_queue_test PRIVATE tent_common gtest gtest_main)
 target_include_directories(admission_queue_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME admission_queue_test COMMAND admission_queue_test)
+
+add_executable(
+  tent_gds_operation_scheduler_test
+  gds_operation_scheduler_test.cpp
+  ../src/runtime/gds_operation_scheduler.cpp)
+target_link_libraries(tent_gds_operation_scheduler_test PRIVATE tent_common)
+target_include_directories(tent_gds_operation_scheduler_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_gds_operation_scheduler_test
+         COMMAND tent_gds_operation_scheduler_test)
+
+add_executable(
+  tent_admission_queue_operation_test
+  admission_queue_operation_test.cpp
+  ../src/runtime/admission_queue.cpp
+  ../src/runtime/gds_operation_scheduler.cpp)
+target_link_libraries(tent_admission_queue_operation_test PRIVATE tent_common)
+target_include_directories(tent_admission_queue_operation_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_admission_queue_operation_test
+         COMMAND tent_admission_queue_operation_test)
 
 add_executable(tent_ip_utils_test ip_utils_test.cpp)
 target_link_libraries(tent_ip_utils_test PRIVATE tent_common gtest gtest_main)
@@ -94,6 +118,15 @@ target_link_libraries(tent_rdma_transport_test
 target_include_directories(tent_rdma_transport_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_rdma_transport_test COMMAND tent_rdma_transport_test)
+
+if(TARGET tent_xport_gds)
+  add_executable(tent_gds_block_io_test gds_block_io_test.cpp)
+  target_link_libraries(tent_gds_block_io_test
+                        PRIVATE gtest gtest_main tent_link_group)
+  target_include_directories(tent_gds_block_io_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_gds_block_io_test COMMAND tent_gds_block_io_test)
+endif()
 
 if(USE_HIP)
   find_package(HIP REQUIRED)
@@ -190,3 +223,17 @@ target_include_directories(tent_runtime_queue_dispatch_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_runtime_queue_dispatch_test
          COMMAND tent_runtime_queue_dispatch_test)
+
+add_executable(tent_gds_fifo_dispatch_test gds_fifo_dispatch_test.cpp)
+target_include_directories(tent_gds_fifo_dispatch_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_gds_fifo_dispatch_test
+         COMMAND tent_gds_fifo_dispatch_test)
+
+add_executable(tent_runtime_operation_timeline_test
+               runtime_operation_timeline_test.cpp)
+target_include_directories(
+  tent_runtime_operation_timeline_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_runtime_operation_timeline_test
+         COMMAND tent_runtime_operation_timeline_test)

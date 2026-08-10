@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -46,6 +48,53 @@ namespace tent {
 namespace {
 constexpr uint8_t kRedisMaxDbIndex = 255;
 constexpr uint8_t kRedisDefaultDbIndex = 0;
+// The default must absorb normal overlapping vLLM BatchPut bursts. The
+// backlog is still finite, but only an explicitly tighter deployment setting
+// should turn routine 126/192-owner submits into synchronous rejection.
+// Keep enough backlog for three overlapping 192-key / 2.25 MiB KV
+// operations, but do not turn the runtime queue into an unbounded lease
+// holding area. Deployments with a different operation shape can override
+// both high-watermarks explicitly.
+constexpr size_t kDefaultMinWaitingOwners = 1024;
+constexpr size_t kDefaultMinWaitingBytes = size_t{2} << 30;
+constexpr size_t kRuntimeQueueSummarySampleCapacity = 4096;
+constexpr auto kRuntimeQueueSummaryInterval = std::chrono::seconds(1);
+
+size_t saturatingMultiply(size_t value, size_t multiplier) {
+    if (value > std::numeric_limits<size_t>::max() / multiplier) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return value * multiplier;
+}
+
+size_t saturatingAdd(size_t lhs, size_t rhs) {
+    if (rhs > std::numeric_limits<size_t>::max() - lhs) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return lhs + rhs;
+}
+
+uint64_t runtimeOperationKey(uint64_t batch_token,
+                             Request::OpCode opcode) {
+    return (batch_token << 1) |
+           (opcode == Request::WRITE ? uint64_t{1} : uint64_t{0});
+}
+
+GdsDirection runtimeOperationDirection(Request::OpCode opcode) {
+    return opcode == Request::READ ? GdsDirection::Read
+                                   : GdsDirection::Write;
+}
+
+double runtimeQueueNearestRankP99(std::vector<double> samples) {
+    if (samples.empty()) return 0.0;
+    // Samples are capped at 4096, so this integer nearest-rank calculation
+    // cannot overflow.
+    const size_t rank = (samples.size() * 99 + 99) / 100;
+    const size_t index = rank - 1;
+    std::nth_element(samples.begin(), samples.begin() + index,
+                     samples.end());
+    return samples[index];
+}
 }  // namespace
 
 struct Batch {
@@ -284,36 +333,304 @@ Status TransferEngineImpl::construct() {
     hostname_ = conf_->get("rpc_server_hostname", "");
     local_segment_name_ = conf_->get("local_segment_name", "");
     CHECK_STATUS(getRpcServerPortFromConfig(*conf_, 0, port_));
-    merge_requests_ = conf_->get("merge_requests", true);
+    const bool gds_enabled = conf_->get("transports/gds/enable", false);
+    // GDS partial/error completion is currently mapped at logical-owner
+    // granularity. Keep original keys as owners until executable physical
+    // merge carries an exact subrange completion map.
+    merge_requests_ = conf_->get("merge_requests", !gds_enabled);
+    if (gds_enabled && merge_requests_) {
+        LOG(WARNING)
+            << "Disabling generic request merging for GDS because exact "
+               "partial/error subrange mapping is not available";
+        merge_requests_ = false;
+    }
     max_failover_attempts_ = conf_->get("max_failover_attempts", 3);
     enable_auto_failover_on_poll_ =
         conf_->get("enable_auto_failover_on_poll", true);
     enable_progress_worker_ = conf_->get("enable_progress_worker", false);
     runtime_queue_config_.enabled = conf_->get("enable_runtime_queue", false);
     if (runtime_queue_config_.enabled) enable_progress_worker_ = true;
+    const size_t default_max_outstanding_owners = gds_enabled ? 64UL : 1024UL;
+    const size_t default_max_outstanding_bytes =
+        gds_enabled ? (256UL << 20) : (1UL << 30);
     runtime_queue_config_.limits.max_outstanding_owners =
-        conf_->get("runtime_queue/max_outstanding_owners", 1024UL);
+        conf_->get("runtime_queue/max_outstanding_owners",
+                   default_max_outstanding_owners);
     runtime_queue_config_.limits.max_outstanding_bytes =
-        conf_->get("runtime_queue/max_outstanding_bytes", 1UL << 30);
+        conf_->get("runtime_queue/max_outstanding_bytes",
+                   default_max_outstanding_bytes);
     runtime_queue_config_.limits.staging_owner_reserve =
         conf_->get("runtime_queue/staging_owner_reserve", 0UL);
     runtime_queue_config_.limits.staging_byte_reserve =
         conf_->get("runtime_queue/staging_byte_reserve", 0UL);
+    const size_t configured_gds_read_workers =
+        conf_->get("transports/gds/read_worker_threads", 16UL);
+    const size_t configured_gds_read_inflight =
+        conf_->get("transports/gds/max_inflight_reads", 16UL);
+    const size_t default_gds_read_inflight =
+        std::min(configured_gds_read_workers, configured_gds_read_inflight);
+    const size_t configured_gds_write_workers =
+        conf_->get("transports/gds/write_worker_threads", 4UL);
+    const size_t configured_gds_write_inflight =
+        conf_->get("transports/gds/max_inflight_writes", 1UL);
+    const size_t default_gds_write_inflight =
+        std::min(configured_gds_write_workers, configured_gds_write_inflight);
+    const size_t configured_gds_shared_tokens =
+        conf_->get("transports/gds/shared_device_tokens", 16UL);
+    const auto gds_scheduler_mode_name =
+        conf_->get("runtime_queue/gds_scheduler_mode", "fixed");
+    GdsSchedulerMode gds_scheduler_mode = GdsSchedulerMode::Fixed;
+    if (gds_scheduler_mode_name == "weighted_fair") {
+        gds_scheduler_mode = GdsSchedulerMode::WeightedFair;
+    } else if (gds_scheduler_mode_name != "fixed") {
+        return Status::InvalidArgument(
+            "runtime_queue/gds_scheduler_mode must be fixed or "
+            "weighted_fair" LOC_MARK);
+    }
+    const size_t default_max_dispatch_owners = gds_enabled ? 16UL : 64UL;
     runtime_queue_config_.max_dispatch_owners =
-        conf_->get("runtime_queue/max_dispatch_owners", 64UL);
+        conf_->get("runtime_queue/max_dispatch_owners",
+                   default_max_dispatch_owners);
     runtime_queue_config_.max_dispatch_bytes =
         conf_->get("runtime_queue/max_dispatch_bytes", 64UL << 20);
+    const size_t default_max_waiting_owners = std::max(
+        kDefaultMinWaitingOwners,
+        saturatingMultiply(
+            runtime_queue_config_.limits.max_outstanding_owners, 8));
+    const size_t default_max_waiting_bytes = std::max(
+        kDefaultMinWaitingBytes,
+        saturatingMultiply(
+            runtime_queue_config_.limits.max_outstanding_bytes, 4));
+    runtime_queue_config_.max_waiting_owners =
+        conf_->get("runtime_queue/max_waiting_owners",
+                   default_max_waiting_owners);
+    runtime_queue_config_.max_waiting_bytes =
+        conf_->get("runtime_queue/max_waiting_bytes",
+                   default_max_waiting_bytes);
+    runtime_queue_config_.max_dispatch_read_owners = conf_->get(
+        "runtime_queue/max_dispatch_read_owners",
+        gds_enabled ? std::min(default_gds_read_inflight,
+                              runtime_queue_config_.max_dispatch_owners)
+                    : runtime_queue_config_.max_dispatch_owners);
+    runtime_queue_config_.max_dispatch_write_owners = conf_->get(
+        "runtime_queue/max_dispatch_write_owners",
+        gds_enabled ? std::min(
+                          gds_scheduler_mode ==
+                                  GdsSchedulerMode::WeightedFair
+                              ? std::max<size_t>(
+                                    default_gds_write_inflight, 2)
+                              : default_gds_write_inflight,
+                          runtime_queue_config_.max_dispatch_owners)
+                    : runtime_queue_config_.max_dispatch_owners);
+    runtime_queue_config_.gds_scheduler.mode = gds_scheduler_mode;
+    runtime_queue_config_.gds_scheduler.shared_tokens = conf_->get(
+        "runtime_queue/gds_shared_physical_tokens",
+        runtime_queue_config_.max_dispatch_owners);
+    runtime_queue_config_.gds_scheduler.read_standalone_tokens = conf_->get(
+        "runtime_queue/gds_read_standalone_tokens",
+        runtime_queue_config_.max_dispatch_read_owners);
+    runtime_queue_config_.gds_scheduler.write_standalone_tokens = conf_->get(
+        "runtime_queue/gds_write_standalone_tokens",
+        runtime_queue_config_.max_dispatch_write_owners);
+    runtime_queue_config_.gds_scheduler.contended_write_tokens = conf_->get(
+        "runtime_queue/gds_contended_write_tokens", 1UL);
+    runtime_queue_config_.gds_scheduler.read_quantum_bytes = conf_->get(
+        "runtime_queue/gds_read_quantum_bytes", 8UL << 20);
+    runtime_queue_config_.gds_scheduler.write_quantum_bytes = conf_->get(
+        "runtime_queue/gds_write_quantum_bytes", 2UL << 20);
+    runtime_queue_config_.gds_scheduler.credit_cap_quanta = conf_->get(
+        "runtime_queue/gds_credit_cap_quanta", 2UL);
+    runtime_queue_config_.gds_scheduler.primary_read_tokens = conf_->get(
+        "runtime_queue/gds_primary_read_tokens",
+        std::min<size_t>(
+            16, runtime_queue_config_.gds_scheduler.shared_tokens));
+    runtime_queue_config_.gds_scheduler.primary_read_bytes = conf_->get(
+        "runtime_queue/gds_primary_read_bytes", 48UL << 20);
+    runtime_queue_config_.gds_scheduler.secondary_segment_requests =
+        conf_->get("runtime_queue/gds_secondary_segment_requests", 8UL);
+    runtime_queue_config_.gds_scheduler.secondary_segment_bytes =
+        conf_->get("runtime_queue/gds_secondary_segment_bytes", 16UL << 20);
+    runtime_queue_config_.gds_write_boost_enabled = conf_->get(
+        "runtime_queue/gds_write_boost_enabled",
+        gds_scheduler_mode == GdsSchedulerMode::WeightedFair);
+    runtime_queue_config_.gds_write_boost.normal_tokens =
+        runtime_queue_config_.gds_scheduler.contended_write_tokens;
+    runtime_queue_config_.gds_write_boost.boosted_tokens = conf_->get(
+        "runtime_queue/gds_write_boost_tokens",
+        std::min<size_t>(
+            2,
+            runtime_queue_config_.gds_scheduler.write_standalone_tokens));
+    runtime_queue_config_.gds_write_boost.promote_windows = conf_->get(
+        "runtime_queue/gds_write_boost_promote_windows", 3UL);
+    runtime_queue_config_.gds_write_boost.demote_windows = conf_->get(
+        "runtime_queue/gds_write_boost_demote_windows", 5UL);
+    runtime_queue_config_.gds_write_boost.cooldown_windows = conf_->get(
+        "runtime_queue/gds_write_boost_cooldown_windows", 10UL);
+    runtime_queue_config_.gds_write_boost_backlog_threshold = conf_->get(
+        "runtime_queue/gds_write_boost_backlog_threshold", 16UL);
+    runtime_queue_config_.gds_write_boost_queue_p99_us =
+        static_cast<double>(conf_->get(
+            "runtime_queue/gds_write_boost_queue_p99_us", 50000UL));
+    runtime_queue_config_.gds_write_boost_read_p99_us =
+        static_cast<double>(conf_->get(
+            "runtime_queue/gds_write_boost_read_p99_us", 75000UL));
+    if (runtime_queue_config_.gds_write_boost_enabled &&
+        (runtime_queue_config_.gds_write_boost.boosted_tokens <=
+             runtime_queue_config_.gds_write_boost.normal_tokens ||
+         runtime_queue_config_.gds_write_boost.boosted_tokens >
+             runtime_queue_config_.gds_scheduler
+                 .write_standalone_tokens ||
+         (gds_enabled &&
+          runtime_queue_config_.gds_write_boost.boosted_tokens >
+              default_gds_write_inflight) ||
+         runtime_queue_config_.gds_write_boost.promote_windows == 0 ||
+         runtime_queue_config_.gds_write_boost.demote_windows == 0 ||
+         runtime_queue_config_.gds_write_boost.cooldown_windows == 0 ||
+         runtime_queue_config_.gds_write_boost_backlog_threshold == 0)) {
+        return Status::InvalidArgument(
+            "invalid GDS WRITE boost hysteresis configuration"
+            LOC_MARK);
+    }
+    gds_write_boost_controller_ = GdsWriteBoostController(
+        runtime_queue_config_.gds_write_boost);
+    runtime_queue_config_.gds_segment_max_requests =
+        conf_->get("runtime_queue/gds_segment_max_requests", 8UL);
+    runtime_queue_config_.gds_segment_max_bytes =
+        conf_->get("runtime_queue/gds_segment_max_bytes", 16UL << 20);
+    const size_t default_progress_fallback_interval_us =
+        gds_enabled ? 1000UL : 50000UL;
     runtime_queue_config_.progress_fallback_interval =
         std::chrono::microseconds(
-            conf_->get("runtime_queue/progress_fallback_interval_us", 50000UL));
+            conf_->get("runtime_queue/progress_fallback_interval_us",
+                       default_progress_fallback_interval_us));
     if (runtime_queue_config_.enabled &&
-        (runtime_queue_config_.max_dispatch_owners == 0 ||
-         runtime_queue_config_.max_dispatch_bytes == 0)) {
+        (runtime_queue_config_.limits.max_outstanding_owners == 0 ||
+         runtime_queue_config_.limits.max_outstanding_bytes == 0 ||
+         runtime_queue_config_.max_dispatch_owners == 0 ||
+         runtime_queue_config_.max_dispatch_bytes == 0 ||
+         runtime_queue_config_.max_waiting_owners == 0 ||
+         runtime_queue_config_.max_waiting_bytes == 0 ||
+         runtime_queue_config_.max_dispatch_read_owners == 0 ||
+         runtime_queue_config_.max_dispatch_write_owners == 0 ||
+         runtime_queue_config_.gds_segment_max_requests == 0 ||
+         runtime_queue_config_.gds_segment_max_bytes == 0)) {
         return Status::InvalidArgument(
-            "runtime queue dispatch window must be non-zero" LOC_MARK);
+            "runtime queue limits, waiting backlog, and dispatch window must "
+            "be non-zero"
+            LOC_MARK);
+    }
+    if (runtime_queue_config_.enabled && gds_enabled) {
+        GdsOperationScheduler scheduler(
+            runtime_queue_config_.gds_scheduler);
+        CHECK_STATUS(scheduler.status());
+        const size_t effective_gds_shared_tokens =
+            std::min(configured_gds_shared_tokens,
+                     saturatingAdd(default_gds_read_inflight,
+                                   default_gds_write_inflight));
+        if (runtime_queue_config_.gds_scheduler.shared_tokens >
+                effective_gds_shared_tokens ||
+            runtime_queue_config_.gds_scheduler.read_standalone_tokens >
+                default_gds_read_inflight ||
+            runtime_queue_config_.gds_scheduler.write_standalone_tokens >
+                default_gds_write_inflight) {
+            return Status::InvalidArgument(
+                "runtime GDS token limits exceed transport execution limits"
+                LOC_MARK);
+        }
+    }
+    if (runtime_queue_config_.enabled &&
+        (runtime_queue_config_.max_dispatch_owners >
+             runtime_queue_config_.limits.max_outstanding_owners ||
+         runtime_queue_config_.max_dispatch_bytes >
+             runtime_queue_config_.limits.max_outstanding_bytes ||
+         runtime_queue_config_.max_dispatch_read_owners >
+             runtime_queue_config_.max_dispatch_owners ||
+         runtime_queue_config_.max_dispatch_write_owners >
+             runtime_queue_config_.max_dispatch_owners)) {
+        return Status::InvalidArgument(
+            "runtime queue dispatch window exceeds global/outstanding limits"
+            LOC_MARK);
+    }
+    if (runtime_queue_config_.enabled &&
+        (runtime_queue_config_.limits.staging_owner_reserve >
+             runtime_queue_config_.limits.max_outstanding_owners ||
+         runtime_queue_config_.limits.staging_byte_reserve >
+             runtime_queue_config_.limits.max_outstanding_bytes)) {
+        return Status::InvalidArgument(
+            "runtime queue staging reserve exceeds outstanding limits"
+            LOC_MARK);
+    }
+    if (runtime_queue_config_.enabled) {
+        std::error_code executable_error;
+        const auto executable_path =
+            std::filesystem::read_symlink("/proc/self/exe",
+                                          executable_error);
+        const char* cufile_config =
+            std::getenv("CUFILE_ENV_PATH_JSON");
+        LOG(INFO) << "Runtime queue config: max_dispatch_owners="
+                  << runtime_queue_config_.max_dispatch_owners
+                  << ", max_dispatch_bytes="
+                  << runtime_queue_config_.max_dispatch_bytes
+                  << ", max_waiting_owners="
+                  << runtime_queue_config_.max_waiting_owners
+                  << ", max_waiting_bytes="
+                  << runtime_queue_config_.max_waiting_bytes
+                  << ", max_dispatch_read_owners="
+                  << runtime_queue_config_.max_dispatch_read_owners
+                  << ", max_dispatch_write_owners="
+                  << runtime_queue_config_.max_dispatch_write_owners
+                  << ", gds_scheduler_mode="
+                  << (runtime_queue_config_.gds_scheduler.mode ==
+                              GdsSchedulerMode::Fixed
+                          ? "fixed"
+                          : "weighted_fair")
+                  << ", gds_shared_physical_tokens="
+                  << runtime_queue_config_.gds_scheduler.shared_tokens
+                  << ", gds_segment_max_requests="
+                  << runtime_queue_config_.gds_segment_max_requests
+                  << ", gds_segment_max_bytes="
+                  << runtime_queue_config_.gds_segment_max_bytes
+                  << ", gds_write_boost_enabled="
+                  << runtime_queue_config_.gds_write_boost_enabled
+                  << ", gds_write_boost_tokens="
+                  << runtime_queue_config_.gds_write_boost.boosted_tokens
+                  << ", max_outstanding_owners="
+                  << runtime_queue_config_.limits.max_outstanding_owners
+                  << ", max_outstanding_bytes="
+                  << runtime_queue_config_.limits.max_outstanding_bytes
+                  << ", progress_fallback_interval_us="
+                  << runtime_queue_config_.progress_fallback_interval.count()
+                  << ", merge_requests=" << merge_requests_
+                  << ", gds_enabled=" << gds_enabled
+                  << ", gds_adaptive_concurrency="
+                  << conf_->get(
+                         "transports/gds/adaptive_concurrency", false)
+                  << ", cufile_batch_api=disabled"
+                  << ", cufile_async_api=disabled"
+                  << ", source_config_path="
+                  << conf_->get("runtime/source_config_path", "unknown")
+                  << ", executable_path="
+                  << (executable_error ? "unknown"
+                                       : executable_path.string())
+                  << ", env_CUFILE_ENV_PATH_JSON="
+                  << (cufile_config ? cufile_config : "unset");
+    } else if (gds_enabled) {
+        LOG(WARNING)
+            << "GDS transport is enabled while the TENT runtime queue is "
+               "disabled; large vLLM KV batches will be submitted to cuFile "
+               "without an owner/byte admission window.";
     }
     runtime_queue_ = std::make_unique<LocalTransferAdmissionQueue>(
-        runtime_queue_config_.limits);
+        runtime_queue_config_.limits,
+        runtime_queue_config_.gds_scheduler);
+    for (auto& summary : runtime_queue_summary_) {
+        summary.queue_wait_us.reserve(
+            kRuntimeQueueSummarySampleCapacity);
+        summary.total_latency_us.reserve(
+            kRuntimeQueueSummarySampleCapacity);
+    }
+    runtime_queue_summary_started_at_ =
+        std::chrono::steady_clock::now();
     if (!hostname_.empty())
         CHECK_STATUS(checkLocalIpAddress(hostname_, ipv6_));
     else
@@ -415,6 +732,12 @@ Status TransferEngineImpl::construct() {
 
 Status TransferEngineImpl::deconstruct() {
     // Metrics cleanup is handled automatically by TentMetrics destructor
+
+    {
+        std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+        runtime_queue_stopping_ = true;
+    }
+    admission_waiting_capacity_cv_.notify_all();
 
     // Stop the progress worker first so it cannot race with batch teardown
     // below (it dereferences BatchID into Batch* via progressBatch). Keep the
@@ -529,6 +852,13 @@ Status TransferEngineImpl::getSegmentInfo(SegmentID handle, SegmentInfo& info) {
                                     .length = entry.length,
                                     .location = kWildcardLocation});
         }
+    } else if (desc->type == SegmentType::Block) {
+        info.type = SegmentInfo::File;
+        auto& detail = std::get<BlockSegmentDesc>(desc->detail);
+        info.buffers.emplace_back(
+            SegmentInfo::Buffer{.base = detail.offset,
+                                .length = detail.length,
+                                .location = kWildcardLocation});
     } else {
         info.type = SegmentInfo::Memory;
         auto& detail = std::get<MemorySegmentDesc>(desc->detail);
@@ -945,10 +1275,12 @@ SelectionResult TransferEngineImpl::getTransportType(const Request& request,
     if (transport_selector_ && transport_selector_->isLegacyMode()) {
         SelectionResult result;
         std::vector<TransportType> raw;
-        if (desc->type == SegmentType::File) {
+        if (desc->type == SegmentType::File ||
+            desc->type == SegmentType::Block) {
             if (checkAvailability(transport_list_[GDS], local_mtype))
                 raw.push_back(GDS);
-            if (checkAvailability(transport_list_[IOURING], local_mtype))
+            if (desc->type == SegmentType::File &&
+                checkAvailability(transport_list_[IOURING], local_mtype))
                 raw.push_back(IOURING);
         } else {
             auto entry =
@@ -993,10 +1325,10 @@ SelectionResult TransferEngineImpl::getTransportType(const Request& request,
         request.priority;  // Use request priority for selection
     ctx.policy_name = request.policy_name;  // Optional: bind to specific policy
 
-    if (desc->type == SegmentType::File) {
-        // File segment: use selector with empty buffer_transports
-        ctx.segment_type = SegmentType::File;
-        ctx.same_machine = true;  // File is always local
+    if (desc->type == SegmentType::File || desc->type == SegmentType::Block) {
+        // Storage segments use selector policies with empty buffer_transports.
+        ctx.segment_type = desc->type;
+        ctx.same_machine = true;
         ctx.local_memory_type = local_mtype;
         ctx.remote_memory_type = MTYPE_CPU;
         ctx.buffer_transports = nullptr;  // Empty - use policy priority
@@ -1231,6 +1563,9 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
     for (auto& [target_id, idxs] : by_target) {
         metadata->segmentManager().withCachedSegment(
             target_id, [&](SegmentDesc* target_desc) {
+                if (target_desc->type != SegmentType::Memory) {
+                    return Status::OK();
+                }
                 bool any_missing = false;
                 for (size_t i : idxs) {
                     const auto& r = requests[i];
@@ -1275,6 +1610,9 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
     auto status = metadata_->segmentManager().withCachedSegment(
         request.target_id, [&](SegmentDesc* segment) {
             desc = segment;
+            if (desc->type != SegmentType::Memory) {
+                return Status::OK();
+            }
             entry = desc->findBuffer(request.target_offset, request.length);
             if (!entry)
                 return Status::NeedsRefreshCache(
@@ -1282,7 +1620,7 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
             return Status::OK();
         });
 
-    if (!status.ok()) return;
+    if (!status.ok() || !entry) return;
     auto local =
         Platform::getLoader().getLocation(request.source, 1)[0].location;
     auto remote = entry->location;
@@ -1385,6 +1723,20 @@ Status TransferEngineImpl::prepareSubmit(
             owner.derived_task_ids.push_back(task_id);
         }
         prepared.tasks.push_back({merged_task_index, task_id});
+    }
+
+    size_t gds_input_requests = 0;
+    size_t gds_merged_requests = 0;
+    size_t gds_bytes = 0;
+    for (const auto& owner : prepared.owners) {
+        if (owner.route.transport != GDS) continue;
+        ++gds_merged_requests;
+        gds_input_requests += 1 + owner.derived_task_ids.size();
+        gds_bytes += owner.request.length;
+    }
+    if (gds_input_requests > 0) {
+        TentMetrics::instance().recordGdsCoalescing(
+            gds_input_requests, gds_merged_requests, gds_bytes);
     }
     return Status::OK();
 }
@@ -1501,36 +1853,245 @@ Status TransferEngineImpl::commitPreparedSubmit(
 Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
                                                  const PreparedSubmit& prepared,
                                                  QueueOwnerKind owner_kind) {
-    std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+    std::unique_lock<std::recursive_mutex> lk(progress_mutex_);
+    if (runtime_queue_stopping_) {
+        return Status::InvalidEntry(
+            "runtime queue is stopping" LOC_MARK);
+    }
     if (prepared.tasks.empty()) return Status::OK();
     if (prepared.tasks.size() > batch->max_size - batch->task_list.size()) {
         return Status::TooManyRequests(
             "batch public task capacity exceeded" LOC_MARK);
     }
 
+    const size_t owner_capacity =
+        owner_kind == QueueOwnerKind::User
+            ? runtime_queue_config_.limits.max_outstanding_owners -
+                  runtime_queue_config_.limits.staging_owner_reserve
+            : runtime_queue_config_.limits.max_outstanding_owners;
+    const size_t byte_capacity =
+        owner_kind == QueueOwnerKind::User
+            ? runtime_queue_config_.limits.max_outstanding_bytes -
+                  runtime_queue_config_.limits.staging_byte_reserve
+            : runtime_queue_config_.limits.max_outstanding_bytes;
+    if (owner_capacity == 0 || byte_capacity == 0) {
+        return Status::TooManyRequests(
+            "runtime queue has no capacity for this owner class" LOC_MARK);
+    }
+
+    size_t submit_bytes = 0;
+    std::vector<QueuePhysicalPlan> physical_plans;
+    physical_plans.reserve(prepared.owners.size());
     const uint64_t batch_token =
         batch->queue_token != 0 ? batch->queue_token : nextBatchToken();
-    QueueSubmit submit;
-    submit.batch_token = batch_token;
-    submit.batch_slots_left = batch->max_size - batch->task_list.size();
-    submit.owners.reserve(prepared.owners.size());
     for (const auto& owner : prepared.owners) {
         if (owner.request.length > runtime_queue_config_.max_dispatch_bytes) {
             return Status::TooManyRequests(
                 "request exceeds runtime queue dispatch byte window" LOC_MARK);
         }
-        QueueOwnerInput input;
-        input.owner_task_id = owner.owner_task_id;
-        input.derived_task_ids = owner.derived_task_ids;
-        input.request = owner.request;
-        input.kind = owner_kind;
-        submit.owners.push_back(std::move(input));
+        if (owner.request.length > byte_capacity) {
+            return Status::TooManyRequests(
+                "request exceeds runtime queue admission byte capacity"
+                LOC_MARK);
+        }
+        if (owner.request.length >
+            std::numeric_limits<size_t>::max() - submit_bytes) {
+            return Status::InvalidArgument(
+                "runtime queue submit byte charge overflow" LOC_MARK);
+        }
+        submit_bytes += owner.request.length;
+
+        Transport::RuntimeQueuePlan transport_plan;
+        if (owner.route.transport == GDS) {
+            const auto& transport = transport_list_[GDS];
+            if (!transport) {
+                return Status::InvalidEntry(
+                    "GDS runtime queue planner is unavailable" LOC_MARK);
+            }
+            CHECK_STATUS(transport->planRuntimeQueueRequest(
+                owner.request, transport_plan));
+        } else {
+            transport_plan.physical_ios = 1;
+            transport_plan.physical_bytes = owner.request.length;
+        }
+        if (transport_plan.physical_ios == 0 ||
+            transport_plan.physical_bytes != owner.request.length) {
+            return Status::InvalidEntry(
+                "transport returned an invalid runtime queue plan" LOC_MARK);
+        }
+        physical_plans.push_back(
+            {transport_plan.physical_ios, transport_plan.physical_bytes});
+    }
+    if (prepared.owners.size() > owner_capacity ||
+        submit_bytes > byte_capacity) {
+        LOG_EVERY_N(INFO, 64)
+            << "Runtime queue streaming oversized submit: owners="
+            << prepared.owners.size() << ", bytes=" << submit_bytes
+            << ", admission_owner_capacity=" << owner_capacity
+            << ", admission_byte_capacity=" << byte_capacity;
+    }
+    if (prepared.owners.size() >
+            std::numeric_limits<size_t>::max() -
+                admission_waiting_owners_ ||
+        submit_bytes > std::numeric_limits<size_t>::max() -
+                           admission_waiting_bytes_) {
+        return Status::InvalidArgument(
+            "runtime queue waiting backlog overflow" LOC_MARK);
+    }
+    if (prepared.owners.size() >
+            runtime_queue_config_.max_waiting_owners ||
+        submit_bytes > runtime_queue_config_.max_waiting_bytes) {
+        return Status::TooManyRequests(
+            "single submit exceeds runtime queue pre-admission waiting "
+            "high watermark"
+            LOC_MARK);
     }
 
-    std::vector<QueueOwnerId> admitted_owner_ids;
-    CHECK_STATUS(runtime_queue_->tryAdmit(submit, admitted_owner_ids));
-    batch->queue_token = batch_token;
+    const auto waiting_capacity_available = [&] {
+        return admission_waiting_owners_ <=
+                   runtime_queue_config_.max_waiting_owners &&
+               admission_waiting_bytes_ <=
+                   runtime_queue_config_.max_waiting_bytes &&
+               prepared.owners.size() <=
+                   runtime_queue_config_.max_waiting_owners -
+                       admission_waiting_owners_ &&
+               submit_bytes <= runtime_queue_config_.max_waiting_bytes -
+                                   admission_waiting_bytes_;
+    };
+    if (!admission_waiter_tickets_.empty() ||
+        !waiting_capacity_available()) {
+        if (next_admission_waiter_ticket_ == 0) {
+            return Status::InternalError(
+                "runtime queue admission waiter ticket overflow" LOC_MARK);
+        }
+        const uint64_t waiter_ticket =
+            next_admission_waiter_ticket_++;
+        admission_waiter_tickets_.push_back(waiter_ticket);
+        const auto wait_started = std::chrono::steady_clock::now();
+        LOG(INFO)
+            << "Runtime queue pre-admission backpressure start: "
+            << "waiter_ticket=" << waiter_ticket
+            << ", submit_owners=" << prepared.owners.size()
+            << ", submit_bytes=" << submit_bytes
+            << ", blocked_submitters="
+            << admission_waiter_tickets_.size()
+            << ", waiting_owners=" << admission_waiting_owners_
+            << ", waiting_bytes=" << admission_waiting_bytes_
+            << ", max_waiting_owners="
+            << runtime_queue_config_.max_waiting_owners
+            << ", max_waiting_bytes="
+            << runtime_queue_config_.max_waiting_bytes;
+        notifyRuntimeQueueReady();
+        admission_waiting_capacity_cv_.wait(lk, [&] {
+            return runtime_queue_stopping_ ||
+                   (!admission_waiter_tickets_.empty() &&
+                    admission_waiter_tickets_.front() ==
+                        waiter_ticket &&
+                    waiting_capacity_available());
+        });
+        if (runtime_queue_stopping_) {
+            auto waiter_it = std::find(
+                admission_waiter_tickets_.begin(),
+                admission_waiter_tickets_.end(), waiter_ticket);
+            if (waiter_it != admission_waiter_tickets_.end()) {
+                admission_waiter_tickets_.erase(waiter_it);
+            }
+            admission_waiting_capacity_cv_.notify_all();
+            return Status::InvalidEntry(
+                "runtime queue stopped while submit was backpressured"
+                LOC_MARK);
+        }
+        if (admission_waiter_tickets_.empty() ||
+            admission_waiter_tickets_.front() != waiter_ticket) {
+            auto waiter_it = std::find(
+                admission_waiter_tickets_.begin(),
+                admission_waiter_tickets_.end(), waiter_ticket);
+            if (waiter_it != admission_waiter_tickets_.end()) {
+                admission_waiter_tickets_.erase(waiter_it);
+            }
+            admission_waiting_capacity_cv_.notify_all();
+            return Status::InternalError(
+                "runtime queue admission waiter order corrupted"
+                LOC_MARK);
+        }
+        admission_waiter_tickets_.pop_front();
+        // Wake the next ticket while retaining progress_mutex_. It cannot
+        // observe capacity until this submit's accounting is committed or
+        // this function exits with an error.
+        admission_waiting_capacity_cv_.notify_all();
+        const double wait_us =
+            std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - wait_started)
+                .count();
+        LOG(INFO)
+            << "Runtime queue pre-admission backpressure end: "
+            << "waiter_ticket=" << waiter_ticket
+            << ", submit_owners=" << prepared.owners.size()
+            << ", submit_bytes=" << submit_bytes
+            << ", wait_us=" << wait_us
+            << ", waiting_owners=" << admission_waiting_owners_
+            << ", waiting_bytes=" << admission_waiting_bytes_;
+    }
 
+    std::array<size_t, 2> operation_requests{};
+    std::array<size_t, 2> operation_bytes{};
+    std::array<size_t, 2> operation_physical_ios{};
+    for (size_t owner_index = 0; owner_index < prepared.owners.size();
+         ++owner_index) {
+        const auto& owner = prepared.owners[owner_index];
+        if (owner.route.transport != GDS) continue;
+        const size_t direction_index =
+            owner.request.opcode == Request::READ ? 0 : 1;
+        if (operation_requests[direction_index] ==
+                std::numeric_limits<size_t>::max() ||
+            owner.request.length >
+                std::numeric_limits<size_t>::max() -
+                    operation_bytes[direction_index] ||
+            physical_plans[owner_index].physical_ios >
+                std::numeric_limits<size_t>::max() -
+                    operation_physical_ios[direction_index]) {
+            return Status::InvalidArgument(
+                "GDS operation timeline accounting overflow" LOC_MARK);
+        }
+        ++operation_requests[direction_index];
+        operation_bytes[direction_index] += owner.request.length;
+        operation_physical_ios[direction_index] +=
+            physical_plans[owner_index].physical_ios;
+    }
+    for (size_t direction_index = 0; direction_index < 2;
+         ++direction_index) {
+        if (operation_requests[direction_index] == 0) continue;
+        const auto opcode = direction_index == 0 ? Request::READ
+                                                 : Request::WRITE;
+        const uint64_t key = runtimeOperationKey(batch_token, opcode);
+        auto [timeline_it, inserted] =
+            runtime_operation_timelines_.try_emplace(
+                key, batch_token, runtimeOperationDirection(opcode),
+                prepared.submit_time);
+        if (!timeline_it->second.addPlannedBatch(
+                operation_requests[direction_index],
+                operation_bytes[direction_index],
+                operation_physical_ios[direction_index])) {
+            return Status::InternalError(
+                "failed to extend GDS operation timeline" LOC_MARK);
+        }
+        LOG(INFO)
+            << "GDS operation timeline "
+            << (inserted ? "start" : "extend")
+            << ": operation_token=" << batch_token
+            << ", direction="
+            << (opcode == Request::READ ? "READ" : "WRITE")
+            << ", added_logical_requests="
+            << operation_requests[direction_index]
+            << ", added_logical_bytes="
+            << operation_bytes[direction_index]
+            << ", added_planned_physical_ios="
+            << operation_physical_ios[direction_index]
+            << ", distinct_request_count=unknown"
+            << ", distinct_conversation_count=unknown";
+    }
+
+    batch->queue_token = batch_token;
     batch->task_list.insert(batch->task_list.end(), prepared.tasks.size(),
                             TaskInfo{});
     for (const auto& task_plan : prepared.tasks) {
@@ -1546,25 +2107,521 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         task.sub_task_id = -1;
         task.device_mask = owner.route.device_mask;
         task.derived = task_plan.task_id != owner.owner_task_id;
+        task.runtime_admission_waiting = true;
     }
 
-    for (size_t i = 0; i < admitted_owner_ids.size(); ++i) {
-        QueuedOwnerState queued;
-        queued.batch = batch;
-        queued.owner_task_id = prepared.owners[i].owner_task_id;
-        queued.byte_charge = prepared.owners[i].request.length;
-        queued.public_task_ids.push_back(prepared.owners[i].owner_task_id);
-        queued.public_task_ids.insert(
-            queued.public_task_ids.end(),
-            prepared.owners[i].derived_task_ids.begin(),
-            prepared.owners[i].derived_task_ids.end());
-        queued_owners_.emplace(admitted_owner_ids[i], queued);
+    admission_waiting_owners_ += prepared.owners.size();
+    admission_waiting_bytes_ += submit_bytes;
+    for (size_t owner_index = 0; owner_index < prepared.owners.size();
+         ++owner_index) {
+        const auto& owner = prepared.owners[owner_index];
+        AdmissionWaitingOwner waiting;
+        waiting.batch = batch;
+        waiting.batch_token = batch_token;
+        waiting.owner_task_id = owner.owner_task_id;
+        waiting.derived_task_ids = owner.derived_task_ids;
+        waiting.byte_charge = owner.request.length;
+        waiting.physical_plan = physical_plans[owner_index];
+        waiting.enqueue_time = prepared.submit_time;
+        waiting.initial_transport = owner.route.transport;
+        waiting.kind = owner_kind;
+        admission_waiting_queue_.push_back(std::move(waiting));
+
+        if (owner.route.transport != GDS) continue;
+        if (owner.request.opcode == Request::READ) {
+            ++admission_waiting_gds_reads_;
+        } else {
+            ++admission_waiting_gds_writes_;
+        }
     }
+    updateRuntimeQueueMetrics();
     return Status::OK();
 }
 
+Status TransferEngineImpl::admitWaitingOwners() {
+    struct CapacityReleaseNotifier {
+        std::condition_variable_any& cv;
+        bool released{false};
+        ~CapacityReleaseNotifier() {
+            if (released) cv.notify_all();
+        }
+    } capacity_release_notifier{admission_waiting_capacity_cv_};
+    while (!admission_waiting_queue_.empty()) {
+        const auto find_gds_opcode = [&](Request::OpCode opcode) {
+            return std::find_if(
+                admission_waiting_queue_.begin(),
+                admission_waiting_queue_.end(),
+                [&](const AdmissionWaitingOwner& waiting) {
+                    return waiting.initial_transport == GDS &&
+                           waiting.batch &&
+                           waiting.owner_task_id <
+                               waiting.batch->task_list.size() &&
+                           waiting.batch->task_list[waiting.owner_task_id]
+                                   .request.opcode == opcode;
+                });
+        };
+        const auto non_gds_it = std::find_if(
+            admission_waiting_queue_.begin(),
+            admission_waiting_queue_.end(),
+            [](const AdmissionWaitingOwner& waiting) {
+                return waiting.initial_transport != GDS;
+            });
+        auto read_it = find_gds_opcode(Request::READ);
+        auto write_it = find_gds_opcode(Request::WRITE);
+        const bool has_read = read_it != admission_waiting_queue_.end();
+        const bool has_write = write_it != admission_waiting_queue_.end();
+        const bool choose_read =
+            has_read &&
+            (!has_write || consecutive_admission_read_owners_ <
+                               kMaxConsecutiveAdmissionReads);
+        auto selected_it = choose_read ? read_it : write_it;
+        if (selected_it == admission_waiting_queue_.end() &&
+            non_gds_it == admission_waiting_queue_.end()) {
+            return Status::InternalError(
+                "runtime admission backlog contains no dispatchable owner"
+                LOC_MARK);
+        }
+        if (non_gds_it != admission_waiting_queue_.end() &&
+            (selected_it == admission_waiting_queue_.end() ||
+             std::distance(admission_waiting_queue_.begin(), non_gds_it) <
+                 std::distance(admission_waiting_queue_.begin(),
+                               selected_it))) {
+            selected_it = non_gds_it;
+        }
+
+        const auto waiting = *selected_it;
+        if (!waiting.batch ||
+            waiting.owner_task_id >= waiting.batch->task_list.size()) {
+            return Status::InternalError(
+                "runtime admission owner metadata is stale" LOC_MARK);
+        }
+        const auto& request =
+            waiting.batch->task_list[waiting.owner_task_id].request;
+        auto capacity = runtime_queue_->availableCapacity(waiting.kind);
+        const bool admitting_gds_read =
+            waiting.initial_transport == GDS &&
+            request.opcode == Request::READ;
+        const bool admitting_gds_write =
+            waiting.initial_transport == GDS &&
+            request.opcode == Request::WRITE;
+
+        if (capacity.owners == 0 || request.length > capacity.bytes) break;
+
+        QueueSubmit submit;
+        submit.batch_token = waiting.batch_token;
+        submit.batch_slots_left = 1 + waiting.derived_task_ids.size();
+        QueueOwnerInput input;
+        input.owner_task_id = waiting.owner_task_id;
+        input.derived_task_ids = waiting.derived_task_ids;
+        input.request = request;
+        input.transport = waiting.initial_transport;
+        input.kind = waiting.kind;
+        input.physical_plan = waiting.physical_plan;
+        submit.owners.push_back(std::move(input));
+
+        std::vector<QueueOwnerId> admitted_owner_ids;
+        auto admit_status =
+            runtime_queue_->tryAdmit(submit, admitted_owner_ids);
+        if (admit_status.IsTooManyRequests()) break;
+        CHECK_STATUS(admit_status);
+        if (admitted_owner_ids.size() != 1) {
+            return Status::InternalError(
+                "runtime admission did not publish exactly one owner"
+                LOC_MARK);
+        }
+
+        QueuedOwnerState queued;
+        queued.batch = waiting.batch;
+        queued.owner_task_id = waiting.owner_task_id;
+        queued.byte_charge = waiting.byte_charge;
+        queued.physical_plan = waiting.physical_plan;
+        queued.enqueue_time = waiting.enqueue_time;
+        queued.initial_transport = waiting.initial_transport;
+        queued.public_task_ids.push_back(waiting.owner_task_id);
+        queued.public_task_ids.insert(queued.public_task_ids.end(),
+                                      waiting.derived_task_ids.begin(),
+                                      waiting.derived_task_ids.end());
+        queued_owners_.emplace(admitted_owner_ids.front(),
+                               std::move(queued));
+        waiting.batch->task_list[waiting.owner_task_id]
+            .runtime_admission_waiting = false;
+        for (const auto derived_task_id : waiting.derived_task_ids) {
+            waiting.batch->task_list[derived_task_id]
+                .runtime_admission_waiting = false;
+        }
+
+        if (admission_waiting_owners_ == 0 ||
+            admission_waiting_bytes_ < waiting.byte_charge) {
+            return Status::InternalError(
+                "runtime admission waiting accounting underflow" LOC_MARK);
+        }
+        --admission_waiting_owners_;
+        admission_waiting_bytes_ -= waiting.byte_charge;
+        capacity_release_notifier.released = true;
+        if (admitting_gds_read) {
+            if (admission_waiting_gds_reads_ == 0) {
+                return Status::InternalError(
+                    "runtime READ admission accounting underflow" LOC_MARK);
+            }
+            --admission_waiting_gds_reads_;
+            if (consecutive_admission_read_owners_ <
+                kMaxConsecutiveAdmissionReads) {
+                ++consecutive_admission_read_owners_;
+            }
+        } else if (admitting_gds_write) {
+            if (admission_waiting_gds_writes_ == 0) {
+                return Status::InternalError(
+                    "runtime WRITE admission accounting underflow" LOC_MARK);
+            }
+            --admission_waiting_gds_writes_;
+            consecutive_admission_read_owners_ = 0;
+        }
+        admission_waiting_queue_.erase(selected_it);
+    }
+    if (admission_waiting_queue_.empty()) {
+        consecutive_admission_read_owners_ = 0;
+    }
+    updateRuntimeQueueMetrics();
+    return Status::OK();
+}
+
+void TransferEngineImpl::updateRuntimeQueueMetrics() {
+    size_t queued_gds_reads = admission_waiting_gds_reads_;
+    size_t queued_gds_writes = admission_waiting_gds_writes_;
+    for (const auto& entry : queued_owners_) {
+        const auto& queued = entry.second;
+        if (queued.in_dispatch_window ||
+            queued.initial_transport != GDS || !queued.batch ||
+            queued.owner_task_id >= queued.batch->task_list.size()) {
+            continue;
+        }
+        const auto opcode =
+            queued.batch->task_list[queued.owner_task_id].request.opcode;
+        if (opcode == Request::READ) {
+            ++queued_gds_reads;
+        } else if (opcode == Request::WRITE) {
+            ++queued_gds_writes;
+        }
+    }
+    size_t reserved_gds_read_tokens = 0;
+    if (runtime_queue_) {
+        reserved_gds_read_tokens =
+            runtime_queue_->gdsSchedulerSnapshot().reserved_tokens[0];
+    }
+    const auto& gds_transport = transport_list_[GDS];
+    if (gds_transport) {
+        gds_transport->updateRuntimeQueueDepth(
+            queued_gds_reads, queued_gds_writes,
+            reserved_gds_read_tokens);
+    }
+
+    if (!runtime_queue_config_.enabled || !runtime_queue_) {
+        TentMetrics::instance().updateRuntimeQueue(0, 0, 0, 0);
+        return;
+    }
+    const size_t outstanding_owners = runtime_queue_->outstandingOwners();
+    const size_t outstanding_bytes = runtime_queue_->outstandingBytes();
+    const size_t admitted_queued_owners =
+        outstanding_owners >= dispatch_inflight_owners_
+            ? outstanding_owners - dispatch_inflight_owners_
+            : 0;
+    const size_t admitted_queued_bytes =
+        outstanding_bytes >= dispatch_inflight_bytes_
+            ? outstanding_bytes - dispatch_inflight_bytes_
+            : 0;
+    const size_t queued_owners =
+        admitted_queued_owners + admission_waiting_owners_;
+    const size_t queued_bytes =
+        admitted_queued_bytes + admission_waiting_bytes_;
+    TentMetrics::instance().updateRuntimeQueue(
+        queued_owners, queued_bytes, dispatch_inflight_owners_,
+        dispatch_inflight_bytes_);
+}
+
+void TransferEngineImpl::recordRuntimeQueueWaitSummary(
+    bool read, double queue_wait_seconds) {
+    auto& summary = runtime_queue_summary_[read ? 0 : 1];
+    ++summary.dispatches;
+    const size_t sample_index =
+        summary.queue_wait_samples_seen %
+        kRuntimeQueueSummarySampleCapacity;
+    if (summary.queue_wait_us.size() <
+        kRuntimeQueueSummarySampleCapacity) {
+        summary.queue_wait_us.push_back(queue_wait_seconds * 1e6);
+    } else {
+        summary.queue_wait_us[sample_index] =
+            queue_wait_seconds * 1e6;
+    }
+    ++summary.queue_wait_samples_seen;
+    maybeLogRuntimeQueueSummary(std::chrono::steady_clock::now());
+}
+
+void TransferEngineImpl::recordRuntimeQueueCompletionSummary(
+    bool read, size_t bytes, TransferStatusEnum terminal_status,
+    double total_latency_seconds) {
+    auto& summary = runtime_queue_summary_[read ? 0 : 1];
+    ++summary.completions;
+    if (terminal_status != COMPLETED) {
+        ++summary.failures;
+    } else if (bytes >
+               std::numeric_limits<size_t>::max() - summary.bytes) {
+        summary.bytes = std::numeric_limits<size_t>::max();
+    } else {
+        summary.bytes += bytes;
+    }
+    const size_t sample_index =
+        summary.total_latency_samples_seen %
+        kRuntimeQueueSummarySampleCapacity;
+    if (summary.total_latency_us.size() <
+        kRuntimeQueueSummarySampleCapacity) {
+        summary.total_latency_us.push_back(
+            total_latency_seconds * 1e6);
+    } else {
+        summary.total_latency_us[sample_index] =
+            total_latency_seconds * 1e6;
+    }
+    ++summary.total_latency_samples_seen;
+    maybeLogRuntimeQueueSummary(std::chrono::steady_clock::now());
+}
+
+void TransferEngineImpl::maybeLogRuntimeQueueSummary(
+    std::chrono::steady_clock::time_point now) {
+    if (runtime_queue_summary_started_at_.time_since_epoch().count() == 0) {
+        runtime_queue_summary_started_at_ = now;
+        return;
+    }
+    const auto elapsed = now - runtime_queue_summary_started_at_;
+    if (elapsed < kRuntimeQueueSummaryInterval) return;
+
+    size_t queued_owners = admission_waiting_owners_;
+    size_t queued_bytes = admission_waiting_bytes_;
+    if (runtime_queue_) {
+        const size_t outstanding_owners =
+            runtime_queue_->outstandingOwners();
+        const size_t outstanding_bytes =
+            runtime_queue_->outstandingBytes();
+        queued_owners = saturatingAdd(
+            queued_owners,
+            outstanding_owners >= dispatch_inflight_owners_
+                ? outstanding_owners - dispatch_inflight_owners_
+                : 0);
+        queued_bytes = saturatingAdd(
+            queued_bytes,
+            outstanding_bytes >= dispatch_inflight_bytes_
+                ? outstanding_bytes - dispatch_inflight_bytes_
+                : 0);
+    }
+
+    const auto& read = runtime_queue_summary_[0];
+    const auto& write = runtime_queue_summary_[1];
+    GdsOperationSchedulerSnapshot scheduler_snapshot;
+    if (runtime_queue_) {
+        scheduler_snapshot = runtime_queue_->gdsSchedulerSnapshot();
+    }
+    const double read_total_p99_us =
+        runtimeQueueNearestRankP99(read.total_latency_us);
+    const double write_queue_p99_us =
+        runtimeQueueNearestRankP99(write.queue_wait_us);
+    const size_t queued_read_owners = saturatingAdd(
+        admission_waiting_gds_reads_,
+        scheduler_snapshot.queued_entries[0]);
+    const size_t queued_write_owners = saturatingAdd(
+        admission_waiting_gds_writes_,
+        scheduler_snapshot.queued_entries[1]);
+    const bool write_starved = gdsWriteStarvedInWindow(
+        queued_write_owners, read.dispatches, write.dispatches,
+        runtime_queue_window_max_write_budget_);
+    if (write_starved) {
+        if (runtime_queue_write_starvation_windows_ <
+            std::numeric_limits<uint64_t>::max()) {
+            ++runtime_queue_write_starvation_windows_;
+        }
+        if (consecutive_runtime_queue_write_starvation_windows_ <
+            std::numeric_limits<size_t>::max()) {
+            ++consecutive_runtime_queue_write_starvation_windows_;
+        }
+    } else {
+        consecutive_runtime_queue_write_starvation_windows_ = 0;
+    }
+    if (write_starved &&
+        (consecutive_runtime_queue_write_starvation_windows_ == 3 ||
+         consecutive_runtime_queue_write_starvation_windows_ % 10 == 0)) {
+        LOG(WARNING)
+            << "GDS fixed scheduler write starvation: "
+            << "consecutive_windows="
+            << consecutive_runtime_queue_write_starvation_windows_
+            << ", total_windows="
+            << runtime_queue_write_starvation_windows_
+            << ", queued_read=" << queued_read_owners
+            << ", queued_write=" << queued_write_owners
+            << ", reserved_read="
+            << scheduler_snapshot.reserved_tokens[0]
+            << ", reserved_write="
+            << scheduler_snapshot.reserved_tokens[1]
+            << ", budget_read="
+            << runtime_queue_window_max_read_budget_
+            << ", budget_write="
+            << runtime_queue_window_max_write_budget_
+            << ", last_select_max_tokens="
+            << scheduler_snapshot.last_select_max_tokens
+            << ", max_entries="
+            << scheduler_snapshot.last_select_max_entries
+            << ", last_select_max_bytes="
+            << scheduler_snapshot.last_select_max_bytes
+            << ", last_select_max_read_tokens="
+            << scheduler_snapshot.last_select_max_read_tokens
+            << ", last_select_max_write_tokens="
+            << scheduler_snapshot.last_select_max_write_tokens
+            << ", sequence_barrier="
+            << scheduler_snapshot.last_select_max_enqueue_sequence
+            << ", fixed_write_floor_needed="
+            << scheduler_snapshot.fixed_write_floor_needed
+            << ", fixed_write_floor_dispatched="
+            << scheduler_snapshot.fixed_write_floor_dispatched
+            << ", fixed_write_floor_blocked="
+            << scheduler_snapshot.fixed_write_floor_blocked
+            << ", gds_write_floor_missed="
+            << scheduler_snapshot.gds_write_floor_missed;
+    }
+    if (runtime_queue_config_.gds_write_boost_enabled) {
+        const bool sustained_write_pressure =
+            queued_write_owners >=
+                runtime_queue_config_
+                    .gds_write_boost_backlog_threshold ||
+            write_queue_p99_us >=
+                runtime_queue_config_
+                    .gds_write_boost_queue_p99_us;
+        const bool read_latency_degraded =
+            read_total_p99_us >=
+            runtime_queue_config_.gds_write_boost_read_p99_us;
+        const auto boost_action = gds_write_boost_controller_.update(
+            sustained_write_pressure, read_latency_degraded);
+        if (boost_action != GdsWriteBoostAction::None) {
+            const size_t write_tokens =
+                gds_write_boost_controller_.currentTokens();
+            auto scheduler_update_status =
+                runtime_queue_->setGdsContendedWriteTokens(
+                    write_tokens);
+            Status transport_update_status = Status::OK();
+            const auto& gds_transport = transport_list_[GDS];
+            if (gds_transport) {
+                transport_update_status =
+                    gds_transport->setRuntimeQueueContendedWriteLimit(
+                        write_tokens);
+            }
+            if (!scheduler_update_status.ok() ||
+                !transport_update_status.ok()) {
+                LOG(ERROR) << "Failed to apply GDS WRITE boost: "
+                           << "scheduler="
+                           << scheduler_update_status.ToString()
+                           << ", transport="
+                           << transport_update_status.ToString();
+            } else {
+                LOG(INFO)
+                    << "GDS WRITE boost hysteresis "
+                    << (boost_action == GdsWriteBoostAction::Promote
+                            ? "promoted"
+                            : "demoted")
+                    << ": contended_write_tokens="
+                    << write_tokens
+                    << ", queued_write_owners="
+                    << queued_write_owners
+                    << ", write_queue_p99_us="
+                    << write_queue_p99_us
+                    << ", read_total_p99_us="
+                    << read_total_p99_us;
+            }
+        }
+    }
+    const double elapsed_seconds =
+        std::chrono::duration<double>(elapsed).count();
+    LOG(INFO)
+        << "Runtime queue 1s summary: window_ms="
+        << elapsed_seconds * 1000.0
+        << ", queued_owners=" << queued_owners
+        << ", queued_bytes=" << queued_bytes
+        << ", dispatch_inflight_owners=" << dispatch_inflight_owners_
+        << ", dispatch_inflight_bytes=" << dispatch_inflight_bytes_
+        << ", active_gds_operations="
+        << runtime_operation_timelines_.size()
+        << ", gds_reserved_read_tokens="
+        << scheduler_snapshot.reserved_tokens[0]
+        << ", gds_reserved_write_tokens="
+        << scheduler_snapshot.reserved_tokens[1]
+        << ", gds_reserved_read_bytes="
+        << scheduler_snapshot.reserved_bytes[0]
+        << ", gds_reserved_write_bytes="
+        << scheduler_snapshot.reserved_bytes[1]
+        << ", gds_completed_read_bytes="
+        << scheduler_snapshot.completed_bytes[0]
+        << ", gds_completed_write_bytes="
+        << scheduler_snapshot.completed_bytes[1]
+        << ", gds_fixed_write_floor_needed="
+        << scheduler_snapshot.fixed_write_floor_needed
+        << ", gds_fixed_write_floor_dispatched="
+        << scheduler_snapshot.fixed_write_floor_dispatched
+        << ", gds_fixed_write_floor_blocked="
+        << scheduler_snapshot.fixed_write_floor_blocked
+        << ", gds_write_floor_missed="
+        << scheduler_snapshot.gds_write_floor_missed
+        << ", gds_write_starvation_windows="
+        << runtime_queue_write_starvation_windows_
+        << ", gds_window_max_read_budget="
+        << runtime_queue_window_max_read_budget_
+        << ", gds_window_max_write_budget="
+        << runtime_queue_window_max_write_budget_
+        << ", gds_last_select_max_read_tokens="
+        << scheduler_snapshot.last_select_max_read_tokens
+        << ", gds_last_select_max_write_tokens="
+        << scheduler_snapshot.last_select_max_write_tokens
+        << ", gds_last_select_max_entries="
+        << scheduler_snapshot.last_select_max_entries
+        << ", gds_last_select_max_bytes="
+        << scheduler_snapshot.last_select_max_bytes
+        << ", gds_last_select_max_enqueue_sequence="
+        << scheduler_snapshot.last_select_max_enqueue_sequence
+        << ", READ{dispatches=" << read.dispatches
+        << ", completions=" << read.completions
+        << ", failures=" << read.failures
+        << ", bytes=" << read.bytes
+        << ", throughput_mib_s="
+        << static_cast<double>(read.bytes) /
+               (1024.0 * 1024.0 * elapsed_seconds)
+        << ", queue_wait_p99_us="
+        << runtimeQueueNearestRankP99(read.queue_wait_us)
+        << ", total_p99_us="
+        << read_total_p99_us
+        << "}, WRITE{dispatches=" << write.dispatches
+        << ", completions=" << write.completions
+        << ", failures=" << write.failures
+        << ", bytes=" << write.bytes
+        << ", throughput_mib_s="
+        << static_cast<double>(write.bytes) /
+               (1024.0 * 1024.0 * elapsed_seconds)
+        << ", queue_wait_p99_us="
+        << write_queue_p99_us
+        << ", total_p99_us="
+        << runtimeQueueNearestRankP99(write.total_latency_us)
+        << "}}";
+
+    for (auto& summary : runtime_queue_summary_) {
+        summary.dispatches = 0;
+        summary.completions = 0;
+        summary.failures = 0;
+        summary.bytes = 0;
+        summary.queue_wait_samples_seen = 0;
+        summary.total_latency_samples_seen = 0;
+        summary.queue_wait_us.clear();
+        summary.total_latency_us.clear();
+    }
+    runtime_queue_window_max_read_budget_ = 0;
+    runtime_queue_window_max_write_budget_ = 0;
+    runtime_queue_summary_started_at_ = now;
+}
+
 Status TransferEngineImpl::finishQueuedOwner(
-    QueueOwnerId owner_id, TransferStatusEnum terminal_status) {
+    QueueOwnerId owner_id, size_t actual_transferred_bytes,
+    TransferStatusEnum terminal_status) {
     auto queued_it = queued_owners_.find(owner_id);
     if (queued_it == queued_owners_.end()) {
         return Status::InvalidEntry("queued owner not found" LOC_MARK);
@@ -1572,26 +2629,117 @@ Status TransferEngineImpl::finishQueuedOwner(
     auto& queued = queued_it->second;
     if (queued.in_dispatch_window) {
         if (dispatch_inflight_owners_ == 0 ||
-            dispatch_inflight_bytes_ < queued.byte_charge) {
+            dispatch_inflight_bytes_ < queued.byte_charge ||
+            (queued.gds_read_in_dispatch &&
+             dispatch_inflight_read_ios_ <
+                 queued.dispatch_token_charge) ||
+            (queued.gds_write_in_dispatch &&
+             dispatch_inflight_write_ios_ <
+                 queued.dispatch_token_charge)) {
             return Status::InternalError(
                 "runtime dispatch window accounting underflow" LOC_MARK);
         }
     }
-    CHECK_STATUS(runtime_queue_->complete(owner_id, terminal_status));
+    CHECK_STATUS(runtime_queue_->complete(
+        owner_id, actual_transferred_bytes, terminal_status));
+    const bool is_read =
+        queued.batch->task_list[queued.owner_task_id].request.opcode ==
+        Request::READ;
+    if (queued.initial_transport == GDS) {
+        const uint64_t operation_key = runtimeOperationKey(
+            queued.batch->queue_token,
+            queued.batch->task_list[queued.owner_task_id]
+                .request.opcode);
+        auto timeline_it =
+            runtime_operation_timelines_.find(operation_key);
+        if (timeline_it == runtime_operation_timelines_.end() ||
+            !timeline_it->second.recordCompletion(
+                actual_transferred_bytes,
+                queued.physical_plan.physical_ios,
+                terminal_status)) {
+            LOG(ERROR)
+                << "GDS operation completion timeline is inconsistent: "
+                << "operation_token=" << queued.batch->queue_token
+                << ", owner_id=" << owner_id
+                << ", actual_bytes=" << actual_transferred_bytes
+                << ", physical_ios="
+                << queued.physical_plan.physical_ios;
+        } else {
+            RuntimeOperationTerminal terminal;
+            if (timeline_it->second.takeTerminal(terminal)) {
+                LOG(INFO)
+                    << "GDS operation timeline terminal: operation_token="
+                    << terminal.batch_token
+                    << ", direction="
+                    << (terminal.direction == GdsDirection::Read
+                            ? "READ"
+                            : "WRITE")
+                    << ", logical_requests="
+                    << terminal.logical_requests
+                    << ", logical_bytes=" << terminal.logical_bytes
+                    << ", planned_physical_ios="
+                    << terminal.planned_physical_ios
+                    << ", dispatch_segments="
+                    << terminal.dispatch_segments
+                    << ", dispatched_requests="
+                    << terminal.dispatched_requests
+                    << ", completed_requests="
+                    << terminal.completed_requests
+                    << ", failed_requests="
+                    << terminal.failed_requests
+                    << ", settled_physical_ios="
+                    << terminal.settled_physical_ios
+                    << ", actual_completed_bytes="
+                    << terminal.actual_completed_bytes
+                    << ", queue_wait_us=" << terminal.queue_wait_us
+                    << ", execution_us=" << terminal.execution_us
+                    << ", total_us=" << terminal.total_us
+                    << ", distinct_request_count=unknown"
+                    << ", distinct_conversation_count=unknown";
+                runtime_operation_timelines_.erase(timeline_it);
+            }
+        }
+    }
+    const double total_latency_seconds = std::chrono::duration<double>(
+                                             std::chrono::steady_clock::now() -
+                                             queued.enqueue_time)
+                                             .count();
+    TentMetrics::instance().recordRuntimeQueueTotal(
+        is_read, total_latency_seconds);
+    recordRuntimeQueueCompletionSummary(
+        is_read, actual_transferred_bytes, terminal_status,
+        total_latency_seconds);
     if (queued.in_dispatch_window) {
         --dispatch_inflight_owners_;
         dispatch_inflight_bytes_ -= queued.byte_charge;
+        if (queued.gds_read_in_dispatch) {
+            dispatch_inflight_read_ios_ -= queued.dispatch_token_charge;
+            queued.gds_read_in_dispatch = false;
+        }
+        if (queued.gds_write_in_dispatch) {
+            dispatch_inflight_write_ios_ -= queued.dispatch_token_charge;
+            queued.gds_write_in_dispatch = false;
+        }
+        queued.dispatch_token_charge = 0;
         queued.in_dispatch_window = false;
     }
     for (const auto task_id : queued.public_task_ids) {
         queued.batch->task_list[task_id].status = terminal_status;
     }
     queued_owners_.erase(queued_it);
+    updateRuntimeQueueMetrics();
     return Status::OK();
 }
 
 Status TransferEngineImpl::retireQueueForBatch(Batch* batch) {
     if (!batch || batch->queue_token == 0) return Status::OK();
+    if (std::any_of(batch->task_list.begin(), batch->task_list.end(),
+                    [](const TaskInfo& task) {
+                        return task.runtime_admission_waiting;
+                    })) {
+        return Status::InvalidEntry(
+            "batch still has owners waiting for runtime admission" LOC_MARK);
+    }
     auto status = runtime_queue_->retireBatch(batch->queue_token);
     if (!status.ok()) return status;
     batch->queue_token = 0;
@@ -1605,65 +2753,298 @@ Status TransferEngineImpl::markQueuedOwnerSubmitted(QueueOwnerId owner_id) {
     }
     auto& queued = queued_it->second;
     if (!queued.in_dispatch_window) {
+        const auto& task = queued.batch->task_list[queued.owner_task_id];
+        size_t dispatch_token_charge = 0;
+        if (task.type == GDS) {
+            CHECK_STATUS(runtime_queue_->getGdsReservationTokens(
+                owner_id, dispatch_token_charge));
+        }
         queued.in_dispatch_window = true;
+        queued.dispatch_token_charge = dispatch_token_charge;
         ++dispatch_inflight_owners_;
         dispatch_inflight_bytes_ += queued.byte_charge;
+        if (task.type == GDS && task.request.opcode == Request::READ) {
+            queued.gds_read_in_dispatch = true;
+            dispatch_inflight_read_ios_ += dispatch_token_charge;
+        } else if (task.type == GDS) {
+            queued.gds_write_in_dispatch = true;
+            dispatch_inflight_write_ios_ += dispatch_token_charge;
+        }
+        updateRuntimeQueueMetrics();
     }
     return Status::OK();
 }
 
-Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
-    auto queued_it = queued_owners_.find(owner_id);
-    if (queued_it == queued_owners_.end()) {
-        return Status::InternalError("queued owner metadata missing" LOC_MARK);
-    }
-    const auto queued = queued_it->second;
-    auto* batch = queued.batch;
-    auto& task = batch->task_list[queued.owner_task_id];
-    auto route = resolveTransport(task.request, 0);
-    task.type = route.transport;
-    task.device_mask = route.device_mask;
-    if (task.type == UNSPEC) {
-        return finishQueuedOwner(owner_id, FAILED);
+Status TransferEngineImpl::dispatchQueuedOwners(
+    const std::vector<QueueOwnerId>& owner_ids) {
+    struct DispatchGroup {
+        Batch* batch{nullptr};
+        TransportType type{UNSPEC};
+        uint64_t device_mask{~0ULL};
+        std::vector<QueueOwnerId> owner_ids;
+        std::vector<Request> requests;
+        size_t bytes{0};
+    };
+
+    Status first_error = Status::OK();
+    const auto remember_error = [&](const Status& status) {
+        if (first_error.ok() && !status.ok()) first_error = status;
+    };
+    std::vector<DispatchGroup> groups;
+    groups.reserve(owner_ids.size());
+    for (const auto owner_id : owner_ids) {
+        auto queued_it = queued_owners_.find(owner_id);
+        if (queued_it == queued_owners_.end()) {
+            remember_error(Status::InternalError(
+                "queued owner metadata missing" LOC_MARK));
+            // pickForDispatch() already moved the owner to Dispatching. Do
+            // not strand it there even if the runtime-side metadata is
+            // unexpectedly inconsistent.
+            auto complete_status =
+                runtime_queue_->complete(owner_id, 0, FAILED);
+            remember_error(complete_status);
+            if (complete_status.ok()) updateRuntimeQueueMetrics();
+            continue;
+        }
+        const auto queued = queued_it->second;
+        auto* batch = queued.batch;
+        auto& task = batch->task_list[queued.owner_task_id];
+        const double queue_wait_seconds = std::chrono::duration<double>(
+                                              std::chrono::steady_clock::now() -
+                                              queued.enqueue_time)
+                                              .count();
+        const bool is_read = task.request.opcode == Request::READ;
+        TentMetrics::instance().recordRuntimeQueueWait(
+            is_read, queue_wait_seconds);
+        recordRuntimeQueueWaitSummary(is_read, queue_wait_seconds);
+        // Admission and reservation were computed from this immutable route.
+        // Re-resolving here can switch into or out of GDS without rebuilding
+        // the physical plan and reservation ledger.
+        task.type = queued.initial_transport;
+        if (task.type == UNSPEC) {
+            remember_error(finishQueuedOwner(owner_id, 0, FAILED));
+            continue;
+        }
+
+        if (task.type == TCP) {
+            std::vector<std::string> staging_params;
+            findStagingPolicy(task.request, staging_params);
+            if (!staging_params.empty() && staging_proxy_) {
+                task.staging = true;
+                auto status = staging_proxy_->submit(
+                    &task, (BatchID)batch, staging_params);
+                if (!status.ok()) {
+                    remember_error(
+                        finishQueuedOwner(owner_id, 0, FAILED));
+                } else {
+                    remember_error(markQueuedOwnerSubmitted(owner_id));
+                }
+                continue;
+            }
+        }
+
+        const auto compatible_group =
+            [&](const DispatchGroup& group) {
+                if (group.batch != batch || group.type != task.type ||
+                    group.device_mask != task.device_mask) {
+                    return false;
+                }
+                if (task.type != GDS) return true;
+                if (group.requests.empty() ||
+                    group.requests.front().opcode != task.request.opcode) {
+                    return false;
+                }
+                return gdsDispatchSegmentCanAppend(
+                    {group.requests.size(), group.bytes},
+                    task.request.length,
+                    runtime_queue_config_.gds_segment_max_requests,
+                    runtime_queue_config_.gds_segment_max_bytes);
+            };
+        auto group_it = groups.end();
+        if (task.type == GDS) {
+            // Preserve the scheduler's selected order. Reopening an older
+            // direction group would silently reorder READ/WRITE turns before
+            // they reach the transport FIFO.
+            if (!groups.empty() &&
+                compatible_group(groups.back())) {
+                group_it = std::prev(groups.end());
+            }
+        } else {
+            group_it =
+                std::find_if(groups.begin(), groups.end(),
+                             compatible_group);
+        }
+        if (group_it == groups.end()) {
+            groups.push_back(
+                DispatchGroup{batch, task.type, task.device_mask, {}, {}, 0});
+            group_it = std::prev(groups.end());
+        }
+        group_it->owner_ids.push_back(owner_id);
+        group_it->requests.push_back(task.request);
+        if (task.request.length >
+            std::numeric_limits<size_t>::max() - group_it->bytes) {
+            remember_error(finishQueuedOwner(owner_id, 0, FAILED));
+            group_it->owner_ids.pop_back();
+            group_it->requests.pop_back();
+            continue;
+        }
+        group_it->bytes += task.request.length;
     }
 
-    if (task.type == TCP) {
-        std::vector<std::string> staging_params;
-        findStagingPolicy(task.request, staging_params);
-        if (!staging_params.empty() && staging_proxy_) {
-            task.staging = true;
+    for (auto& group : groups) {
+        auto& transport = transport_list_[group.type];
+        const auto fail_group = [&]() {
+            for (const auto owner_id : group.owner_ids) {
+                auto queued_it = queued_owners_.find(owner_id);
+                if (queued_it == queued_owners_.end()) {
+                    remember_error(Status::InternalError(
+                        "queued owner metadata disappeared" LOC_MARK));
+                    auto complete_status =
+                        runtime_queue_->complete(owner_id, 0, FAILED);
+                    remember_error(complete_status);
+                    if (complete_status.ok()) updateRuntimeQueueMetrics();
+                    continue;
+                }
+                auto& task = queued_it->second.batch->task_list[
+                    queued_it->second.owner_task_id];
+                task.type = UNSPEC;
+                remember_error(finishQueuedOwner(owner_id, 0, FAILED));
+            }
+        };
+        if (!transport) {
+            fail_group();
+            continue;
+        }
+
+        auto& sub_batch = group.batch->sub_batch[group.type];
+        if (!sub_batch) {
             auto status =
-                staging_proxy_->submit(&task, (BatchID)batch, staging_params);
-            if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
-            return markQueuedOwnerSubmitted(owner_id);
+                transport->allocateSubBatch(sub_batch, group.batch->max_size);
+            if (!status.ok()) {
+                fail_group();
+                continue;
+            }
+            attachProgressNotifier(group.batch, sub_batch);
+        }
+        if (group.type == RDMA) sub_batch->device_mask = group.device_mask;
+
+        const size_t first_sub_task_id = sub_batch->size();
+        bool group_metadata_valid = true;
+        for (size_t index = 0; index < group.owner_ids.size(); ++index) {
+            auto queued_it = queued_owners_.find(group.owner_ids[index]);
+            if (queued_it == queued_owners_.end()) {
+                remember_error(Status::InternalError(
+                    "queued owner metadata disappeared" LOC_MARK));
+                group_metadata_valid = false;
+                break;
+            }
+            auto& task = group.batch->task_list[queued_it->second.owner_task_id];
+            task.sub_task_id = first_sub_task_id + index;
+        }
+        if (!group_metadata_valid) {
+            fail_group();
+            continue;
+        }
+
+        if (group.type == GDS) {
+            const auto opcode = group.requests.front().opcode;
+            const uint64_t operation_key = runtimeOperationKey(
+                group.batch->queue_token, opcode);
+            auto timeline_it =
+                runtime_operation_timelines_.find(operation_key);
+            if (timeline_it == runtime_operation_timelines_.end() ||
+                !timeline_it->second.recordDispatchSegment(
+                    group.requests.size(), group.bytes)) {
+                remember_error(Status::InternalError(
+                    "GDS operation dispatch timeline is inconsistent"
+                    LOC_MARK));
+                fail_group();
+                continue;
+            }
+            LOG_EVERY_N(INFO, 64)
+                << "GDS operation segment dispatch: operation_token="
+                << group.batch->queue_token
+                << ", direction="
+                << (opcode == Request::READ ? "READ" : "WRITE")
+                << ", original_requests=" << group.requests.size()
+                << ", logical_bytes=" << group.bytes;
+        }
+
+        const auto is_request_specific_gds_error =
+            [](const Status& candidate) {
+                return candidate.IsInvalidArgument() ||
+                       candidate.IsAddressNotRegistered() ||
+                       candidate.IsDeviceNotFound() ||
+                       candidate.IsNeedsRefreshCache();
+            };
+        auto status = transport->submitTransferTasks(sub_batch, group.requests);
+        if (!status.ok() && group.type == GDS &&
+            is_request_specific_gds_error(status) &&
+            group.requests.size() > 1) {
+            // GDS validates every request before mutating its sub-batch. Retry
+            // a rejected dequeue segment one owner at a time so a stale
+            // mapping or registration affects only the corresponding key.
+            // This is error isolation, not a fast-path retry policy.
+            LOG(WARNING)
+                << "GDS operation segment rejected; isolating "
+                   "request-specific failure across "
+                << group.requests.size() << " owners: "
+                << status.ToString();
+            for (size_t index = 0; index < group.owner_ids.size(); ++index) {
+                const auto owner_id = group.owner_ids[index];
+                auto queued_it = queued_owners_.find(owner_id);
+                if (queued_it == queued_owners_.end()) {
+                    remember_error(Status::InternalError(
+                        "queued owner disappeared during GDS isolation"
+                        LOC_MARK));
+                    auto complete_status =
+                        runtime_queue_->complete(owner_id, 0, FAILED);
+                    remember_error(complete_status);
+                    if (complete_status.ok()) updateRuntimeQueueMetrics();
+                    continue;
+                }
+                auto& task = queued_it->second.batch->task_list[
+                    queued_it->second.owner_task_id];
+                task.sub_task_id = sub_batch->size();
+                auto owner_status = transport->submitTransferTasks(
+                    sub_batch, {group.requests[index]});
+                if (!owner_status.ok()) {
+                    if (!is_request_specific_gds_error(owner_status)) {
+                        remember_error(owner_status);
+                    }
+                    task.type = UNSPEC;
+                    remember_error(finishQueuedOwner(owner_id, 0, FAILED));
+                    continue;
+                }
+                remember_error(markQueuedOwnerSubmitted(owner_id));
+            }
+            continue;
+        }
+        if (!status.ok()) {
+            remember_error(status);
+            fail_group();
+            continue;
+        }
+        LOG_EVERY_N(INFO, 256)
+            << "Runtime queue transport dispatch: transport="
+            << transportTypeName(group.type)
+            << ", requests=" << group.requests.size()
+            << ", bytes=" << group.bytes;
+        for (const auto owner_id : group.owner_ids) {
+            remember_error(markQueuedOwnerSubmitted(owner_id));
         }
     }
-
-    if (!batch->sub_batch[task.type]) {
-        auto& transport = transport_list_[task.type];
-        if (!transport) return finishQueuedOwner(owner_id, FAILED);
-        auto status = transport->allocateSubBatch(batch->sub_batch[task.type],
-                                                  batch->max_size);
-        if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
-        attachProgressNotifier(batch, batch->sub_batch[task.type]);
-    }
-
-    auto& transport = transport_list_[task.type];
-    if (!transport) return finishQueuedOwner(owner_id, FAILED);
-    auto& sub_batch = batch->sub_batch[task.type];
-    if (task.type == RDMA) sub_batch->device_mask = task.device_mask;
-    task.sub_task_id = sub_batch->size();
-    auto status = transport->submitTransferTasks(sub_batch, {task.request});
-    if (!status.ok()) {
-        task.type = UNSPEC;
-        return finishQueuedOwner(owner_id, FAILED);
-    }
-    return markQueuedOwnerSubmitted(owner_id);
+    return first_error;
 }
 
 Status TransferEngineImpl::refillDispatchWindow() {
     std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
     if (!runtime_queue_config_.enabled) return Status::OK();
+    CHECK_STATUS(admitWaitingOwners());
+    // Publish external GDS backlog immediately before selecting owners. The
+    // post-dispatch update below then removes every owner that actually
+    // entered the transport window.
+    updateRuntimeQueueMetrics();
     if (dispatch_inflight_owners_ >=
             runtime_queue_config_.max_dispatch_owners ||
         dispatch_inflight_bytes_ >= runtime_queue_config_.max_dispatch_bytes) {
@@ -1674,11 +3055,38 @@ Status TransferEngineImpl::refillDispatchWindow() {
         runtime_queue_config_.max_dispatch_owners - dispatch_inflight_owners_;
     const size_t byte_budget =
         runtime_queue_config_.max_dispatch_bytes - dispatch_inflight_bytes_;
-    auto picked = runtime_queue_->pickForDispatch(owner_budget, byte_budget);
-    for (const auto owner_id : picked) {
-        CHECK_STATUS(dispatchQueuedOwner(owner_id));
+    size_t read_io_limit =
+        runtime_queue_config_.max_dispatch_read_owners;
+    size_t write_io_limit =
+        runtime_queue_config_.max_dispatch_write_owners;
+    // GDS publishes only its current worker-pool resource caps. Direction and
+    // operation selection remain exclusively in the runtime scheduler.
+    const auto& gds_transport = transport_list_[GDS];
+    if (gds_transport) {
+        read_io_limit = std::min(
+            read_io_limit,
+            gds_transport->runtimeQueueDispatchLimit(Request::READ));
+        write_io_limit = std::min(
+            write_io_limit,
+            gds_transport->runtimeQueueDispatchLimit(Request::WRITE));
     }
-    return Status::OK();
+    const size_t read_budget =
+        read_io_limit > dispatch_inflight_read_ios_
+            ? read_io_limit - dispatch_inflight_read_ios_
+            : 0;
+    const size_t write_budget =
+        write_io_limit > dispatch_inflight_write_ios_
+            ? write_io_limit - dispatch_inflight_write_ios_
+            : 0;
+    runtime_queue_window_max_read_budget_ =
+        std::max(runtime_queue_window_max_read_budget_, read_budget);
+    runtime_queue_window_max_write_budget_ =
+        std::max(runtime_queue_window_max_write_budget_, write_budget);
+    auto picked = runtime_queue_->pickForDispatch(
+        owner_budget, byte_budget, read_budget, write_budget);
+    auto dispatch_status = dispatchQueuedOwners(picked);
+    updateRuntimeQueueMetrics();
+    return dispatch_status;
 }
 
 Status TransferEngineImpl::progressRuntimeQueue() {
@@ -1711,13 +3119,19 @@ Status TransferEngineImpl::progressRuntimeQueue() {
         auto prev_status = task.status;
         TransferStatus task_status;
         CHECK_STATUS(pollTaskStatus(batch, queued.owner_task_id, task_status));
+        // A runtime-queued GDS transfer owns one reservation for its initial
+        // transport attempt. Settle that attempt directly; automatic failover
+        // requires a new per-attempt plan/reservation and must not reuse the
+        // initial GDS accounting. Preserve the existing failover behavior for
+        // other transports.
         updateTaskStatusAfterPoll(batch, queued.owner_task_id, task_status,
-                                  true);
+                                  queued.initial_transport != GDS);
         recordTaskCompletionMetrics(task, prev_status, task_status.s);
 
         if (task_status.s == PENDING) continue;
 
-        CHECK_STATUS(finishQueuedOwner(owner_id, task_status.s));
+        CHECK_STATUS(finishQueuedOwner(
+            owner_id, task_status.transferred_bytes, task_status.s));
         if (task_status.s == COMPLETED)
             CHECK_STATUS(maybeFireSubmitHooks(batch));
         released_window = true;
@@ -1729,7 +3143,8 @@ Status TransferEngineImpl::progressRuntimeQueue() {
 
 bool TransferEngineImpl::hasActiveRuntimeQueue() {
     std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
-    return runtime_queue_config_.enabled && !queued_owners_.empty();
+    return runtime_queue_config_.enabled &&
+           (!queued_owners_.empty() || !admission_waiting_queue_.empty());
 }
 
 bool TransferEngineImpl::shouldQueueSubmit(const PreparedSubmit& prepared,
@@ -1854,8 +3269,12 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     auto result = resolveTransport(task.request, task.xport_priority);
     auto type = result.transport;
     if (type == UNSPEC) {
-        LOG(WARNING) << "No more transports available after "
-                     << transportTypeName(prev_type) << " failed";
+        // One failed physical GDS batch can contain many logical tasks. Avoid
+        // emitting the same failover warning once per task while preserving a
+        // periodic signal for sustained failures.
+        LOG_EVERY_N(WARNING, 64)
+            << "No more transports available after "
+            << transportTypeName(prev_type) << " failed";
         return Status::InvalidEntry("All available transports are failed");
     }
 
@@ -1960,8 +3379,14 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     Batch* batch = (Batch*)(batch_id);
     if (task_id >= batch->task_list.size())
         return Status::InvalidArgument("Invalid task ID" LOC_MARK);
+    if (batch->task_list[task_id].runtime_admission_waiting) {
+        task_status.s = PENDING;
+        task_status.transferred_bytes = 0;
+        return Status::OK();
+    }
     const size_t public_task_id = task_id;
     size_t poll_task_id = task_id;
+    bool runtime_gds_attempt = false;
     CHECK_STATUS(refillDispatchWindow());
     if (runtime_queue_config_.enabled && batch->queue_token != 0) {
         QueueOwnerId owner_id = 0;
@@ -1969,17 +3394,25 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
             batch->queue_token, public_task_id, owner_id);
         if (resolve_status.ok()) {
             TransferStatusEnum public_status = PENDING;
+            size_t actual_transferred_bytes = 0;
             CHECK_STATUS(runtime_queue_->getPublicStatus(
-                batch->queue_token, public_task_id, public_status));
+                batch->queue_token, public_task_id, public_status,
+                &actual_transferred_bytes));
             auto queued_it = queued_owners_.find(owner_id);
+            runtime_gds_attempt =
+                queued_it != queued_owners_.end() &&
+                queued_it->second.initial_transport == GDS;
             if (public_status != PENDING ||
                 (queued_it != queued_owners_.end() &&
                  !queued_it->second.in_dispatch_window)) {
                 task_status.s = public_status;
                 task_status.transferred_bytes =
-                    public_status == COMPLETED
-                        ? batch->task_list[public_task_id].request.length
-                        : 0;
+                    batch->task_list[public_task_id].derived
+                        ? (public_status == COMPLETED
+                               ? batch->task_list[public_task_id]
+                                     .request.length
+                               : 0)
+                        : actual_transferred_bytes;
                 return Status::OK();
             }
             if (batch->task_list[public_task_id].derived &&
@@ -1991,15 +3424,17 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     auto& task = batch->task_list[poll_task_id];
     auto prev_status = task.status;
     CHECK_STATUS(pollTaskStatus(batch, poll_task_id, task_status));
-    updateTaskStatusAfterPoll(batch, poll_task_id, task_status,
-                              enable_auto_failover_on_poll_);
+    updateTaskStatusAfterPoll(
+        batch, poll_task_id, task_status,
+        enable_auto_failover_on_poll_ && !runtime_gds_attempt);
     if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
         task_status.s != PENDING) {
         QueueOwnerId owner_id = 0;
         auto resolve_status = runtime_queue_->resolveOwner(
             batch->queue_token, public_task_id, owner_id);
         if (resolve_status.ok()) {
-            CHECK_STATUS(finishQueuedOwner(owner_id, task_status.s));
+            CHECK_STATUS(finishQueuedOwner(
+                owner_id, task_status.transferred_bytes, task_status.s));
             CHECK_STATUS(refillDispatchWindow());
         }
     }
@@ -2052,8 +3487,10 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
     };
     for (size_t task_id = 0; task_id < batch->task_list.size(); ++task_id) {
         auto& task = batch->task_list[task_id];
+        bool runtime_gds_attempt = false;
         if (task.derived) continue;  // This task is performed by other tasks
         total_tasks++;
+        if (task.runtime_admission_waiting) continue;
         if (runtime_queue_config_.enabled && batch->queue_token != 0) {
             QueueOwnerId owner_id = 0;
             auto resolve_status = runtime_queue_->resolveOwner(
@@ -2063,6 +3500,9 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
                 CHECK_STATUS(runtime_queue_->getPublicStatus(
                     batch->queue_token, task_id, public_status));
                 auto queued_it = queued_owners_.find(owner_id);
+                runtime_gds_attempt =
+                    queued_it != queued_owners_.end() &&
+                    queued_it->second.initial_transport == GDS;
                 if (public_status == PENDING) {
                     if (queued_it != queued_owners_.end() &&
                         !queued_it->second.in_dispatch_window) {
@@ -2096,14 +3536,18 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         }
         auto prev_status = task.status;
         CHECK_STATUS(pollTaskStatus(batch, task_id, task_status));
-        updateTaskStatusAfterPoll(batch, task_id, task_status, allow_failover);
+        updateTaskStatusAfterPoll(
+            batch, task_id, task_status,
+            allow_failover && !runtime_gds_attempt);
         if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
             task_status.s != PENDING) {
             QueueOwnerId owner_id = 0;
             auto resolve_status = runtime_queue_->resolveOwner(
                 batch->queue_token, task_id, owner_id);
             if (resolve_status.ok()) {
-                CHECK_STATUS(finishQueuedOwner(owner_id, task_status.s));
+                CHECK_STATUS(finishQueuedOwner(
+                    owner_id, task_status.transferred_bytes,
+                    task_status.s));
                 CHECK_STATUS(refillDispatchWindow());
             }
         }

@@ -3,7 +3,12 @@
 #include "master_metric_manager.h"
 #include "utils/zstd_util.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
+#include <set>
+#include <unordered_set>
 
 namespace mooncake {
 namespace {
@@ -1469,6 +1474,581 @@ void NoFSegmentManager::GetMountedSegmentsSnapshot(
         segments.push_back(MountedNoFSegmentSnapshot{
             segment_id, mounted_segment.client_id, mounted_segment.segment,
             mounted_segment.status});
+    }
+}
+
+namespace {
+
+bool StartsWithBlockUri(const std::string& uri) {
+    return uri.rfind("block://", 0) == 0;
+}
+
+bool CheckedRangeEnd(uint64_t base, uint64_t size, uint64_t& end) {
+    if (base > std::numeric_limits<uint64_t>::max() - size) {
+        return false;
+    }
+    end = base + size;
+    return true;
+}
+
+bool HasAliveGdsSsdAccessor(const GdsSsdSegment& segment,
+                            const std::string& client_host) {
+    if (client_host.empty()) {
+        return true;
+    }
+    return std::any_of(segment.accessors.begin(), segment.accessors.end(),
+                       [&client_host](const GdsSsdAccessor& accessor) {
+                           return accessor.client_host == client_host &&
+                                  accessor.alive;
+                       });
+}
+
+ErrorCode ValidateGdsSsdAccessor(const GdsSsdSegment& segment,
+                                 const GdsSsdAccessor& accessor) {
+    if (accessor.client_host.empty() || accessor.segment_uri.empty()) {
+        LOG(ERROR) << "GDS SSD accessor invalid: empty client_host or uri";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (!StartsWithBlockUri(accessor.segment_uri) ||
+        accessor.segment_uri == "block://") {
+        LOG(ERROR) << "GDS SSD accessor invalid: segment_uri="
+                   << accessor.segment_uri << ", expected block:// URI";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (accessor.namespace_id != segment.namespace_id ||
+        accessor.block_size != segment.block_size ||
+        accessor.allocation_alignment != segment.allocation_alignment) {
+        LOG(ERROR) << "GDS SSD accessor invalid: client_host="
+                   << accessor.client_host
+                   << ", metadata does not match segment=" << segment.name;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    uint64_t alloc_end = 0;
+    if (!CheckedRangeEnd(segment.base, segment.size, alloc_end) ||
+        accessor.size < alloc_end) {
+        LOG(ERROR) << "GDS SSD accessor invalid: client_host="
+                   << accessor.client_host << ", accessor_size="
+                   << accessor.size << ", required_end=" << alloc_end;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode ValidateGdsSsdSegment(const GdsSsdSegment& segment) {
+    if (segment.name.empty() || segment.size == 0 ||
+        segment.block_size == 0 || segment.allocation_alignment == 0 ||
+        segment.namespace_id.empty()) {
+        LOG(ERROR) << "GDS SSD segment invalid: name=" << segment.name
+                   << ", size=" << segment.size
+                   << ", block_size=" << segment.block_size
+                   << ", allocation_alignment="
+                   << segment.allocation_alignment
+                   << ", namespace_id=" << segment.namespace_id;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (segment.base % segment.allocation_alignment != 0) {
+        LOG(ERROR) << "GDS SSD segment invalid: base=" << segment.base
+                   << " is not aligned to "
+                   << segment.allocation_alignment;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (segment.allocation_alignment < segment.block_size ||
+        segment.allocation_alignment % segment.block_size != 0) {
+        LOG(ERROR) << "GDS SSD segment invalid: allocation_alignment="
+                   << segment.allocation_alignment
+                   << " must be a multiple of block_size="
+                   << segment.block_size;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    uint64_t alloc_end = 0;
+    if (!CheckedRangeEnd(segment.base, segment.size, alloc_end)) {
+        LOG(ERROR) << "GDS SSD segment invalid: range overflow, base="
+                   << segment.base << ", size=" << segment.size;
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    std::set<std::string> seen_hosts;
+    for (const auto& accessor : segment.accessors) {
+        auto err = ValidateGdsSsdAccessor(segment, accessor);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        if (!seen_hosts.insert(accessor.client_host).second) {
+            LOG(ERROR) << "GDS SSD segment invalid: duplicated accessor host="
+                       << accessor.client_host;
+            return ErrorCode::INVALID_PARAMS;
+        }
+    }
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
+/* ScopedGdsSsdSegmentAccess Implementation */
+ErrorCode ScopedGdsSsdSegmentAccess::MountSegment(
+    const GdsSsdSegment& segment) {
+    ErrorCode validation = ValidateGdsSsdSegment(segment);
+    if (validation != ErrorCode::OK) {
+        return validation;
+    }
+
+    if (gds_segment_manager_->mounted_segments_.find(segment.id) !=
+        gds_segment_manager_->mounted_segments_.end()) {
+        LOG(WARNING) << "GDS SSD segment mount: segment_name=" << segment.name
+                     << ", warn=segment_already_exists_by_id";
+        return ErrorCode::SEGMENT_ALREADY_EXISTS;
+    }
+    if (gds_segment_manager_->segment_id_by_name_.find(segment.name) !=
+        gds_segment_manager_->segment_id_by_name_.end()) {
+        LOG(WARNING) << "GDS SSD segment mount: segment_name=" << segment.name
+                     << ", warn=segment_already_exists_by_name";
+        return ErrorCode::SEGMENT_ALREADY_EXISTS;
+    }
+
+    std::shared_ptr<BufferAllocatorBase> allocator;
+    try {
+        allocator = std::make_shared<OffsetBufferAllocator>(
+            segment.name, segment.base, segment.size, segment.name,
+            ReplicaType::GDS_SSD);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "GDS SSD segment mount: segment_name=" << segment.name
+                   << ", error=exception_during_allocator_creation, what="
+                   << e.what();
+        return ErrorCode::INVALID_PARAMS;
+    } catch (...) {
+        LOG(ERROR) << "GDS SSD segment mount: segment_name=" << segment.name
+                   << ", error=unknown_exception_during_allocator_creation";
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    if (!allocator) {
+        LOG(ERROR) << "GDS SSD segment mount: segment_name=" << segment.name
+                   << ", error=failed_to_create_allocator";
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    gds_segment_manager_->allocator_manager_.addAllocator(segment.name,
+                                                          allocator);
+    gds_segment_manager_->mounted_segments_[segment.id] = {
+        segment, SegmentStatus::OK, std::move(allocator)};
+    gds_segment_manager_->segment_id_by_name_[segment.name] = segment.id;
+    MasterMetricManager::instance().inc_total_gds_capacity(segment.name,
+                                                           segment.size);
+    return ErrorCode::OK;
+}
+
+tl::expected<GdsSsdReplicaMeta, ErrorCode>
+ScopedGdsSsdSegmentAccess::AllocateReplica(
+    size_t object_size, const std::vector<std::string>& preferred_segments,
+    const std::set<std::string>& excluded_segments,
+    const std::string& client_host) {
+    using FailureReason =
+        MasterMetricManager::GdsSsdAllocationFailureReason;
+    auto& metrics = MasterMetricManager::instance();
+    if (object_size == 0) {
+        metrics.inc_gds_allocation_failure(FailureReason::INVALID_REQUEST);
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    std::vector<UUID> candidates;
+    std::set<std::string> candidate_names;
+    bool saw_segment_without_accessor = false;
+    auto add_candidate = [&](const UUID& segment_id) {
+        auto segment_it = gds_segment_manager_->mounted_segments_.find(
+            segment_id);
+        if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+            return;
+        }
+        const auto& segment = segment_it->second.segment;
+        if (excluded_segments.contains(segment.name) ||
+            !candidate_names.insert(segment.name).second) {
+            return;
+        }
+        if (!HasAliveGdsSsdAccessor(segment, client_host)) {
+            saw_segment_without_accessor = true;
+            return;
+        }
+        candidates.push_back(segment_id);
+    };
+
+    if (!preferred_segments.empty()) {
+        for (const auto& segment_name : preferred_segments) {
+            if (excluded_segments.contains(segment_name)) {
+                continue;
+            }
+            auto name_it = gds_segment_manager_->segment_id_by_name_.find(
+                segment_name);
+            if (name_it != gds_segment_manager_->segment_id_by_name_.end()) {
+                add_candidate(name_it->second);
+            }
+        }
+    } else {
+        for (const auto& segment_entry :
+             gds_segment_manager_->mounted_segments_) {
+            add_candidate(segment_entry.first);
+        }
+    }
+
+    if (candidates.empty()) {
+        metrics.inc_gds_allocation_failure(
+            saw_segment_without_accessor ? FailureReason::NO_ACCESSOR
+                                         : FailureReason::NO_SEGMENT);
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+
+    bool saw_alignment_mismatch = false;
+    bool saw_capacity_failure = false;
+    for (const auto& segment_id : candidates) {
+        auto segment_it = gds_segment_manager_->mounted_segments_.find(
+            segment_id);
+        if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+            continue;
+        }
+        auto& mounted_segment = segment_it->second;
+        if (mounted_segment.status != SegmentStatus::OK ||
+            !mounted_segment.buf_allocator) {
+            continue;
+        }
+
+        const auto& segment = mounted_segment.segment;
+        if (segment.allocation_alignment == 0 ||
+            object_size % segment.allocation_alignment != 0) {
+            saw_alignment_mismatch = true;
+            VLOG(1) << "GDS SSD allocation skipped: segment="
+                    << segment.name << ", object_size=" << object_size
+                    << ", alignment=" << segment.allocation_alignment;
+            continue;
+        }
+
+        auto buffer = mounted_segment.buf_allocator->allocate(object_size);
+        if (!buffer) {
+            saw_capacity_failure = true;
+            continue;
+        }
+
+        const auto offset = static_cast<uint64_t>(
+            reinterpret_cast<std::uintptr_t>(buffer->data()));
+        if (offset % segment.allocation_alignment != 0) {
+            LOG(ERROR) << "GDS SSD allocation returned unaligned offset: "
+                       << "segment=" << segment.name
+                       << ", offset=" << offset
+                       << ", alignment=" << segment.allocation_alignment;
+            metrics.inc_gds_allocation_failure(
+                FailureReason::INVALID_OFFSET);
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+
+        GdsSsdReplicaMeta meta;
+        meta.segment_id = segment.id;
+        meta.segment_name = segment.name;
+        meta.offset = offset;
+        meta.object_size = static_cast<uint64_t>(object_size);
+        meta.block_size = segment.block_size;
+        meta.allocation_alignment = segment.allocation_alignment;
+
+        GdsSsdAllocationKey key{meta.segment_id, meta.offset};
+        if (gds_segment_manager_->allocation_records_.contains(key)) {
+            LOG(ERROR) << "GDS SSD allocation collided: segment="
+                       << segment.name << ", offset=" << meta.offset;
+            metrics.inc_gds_allocation_failure(FailureReason::COLLISION);
+            return tl::make_unexpected(ErrorCode::INVALID_REPLICA);
+        }
+
+        gds_segment_manager_->allocation_records_.emplace(
+            key, GdsSsdAllocationRecord{meta, std::move(buffer), false});
+        MasterMetricManager::instance().inc_gds_pending_size(
+            segment.name, static_cast<int64_t>(meta.object_size));
+        metrics.inc_gds_allocation_success();
+        return meta;
+    }
+
+    if (saw_alignment_mismatch) {
+        metrics.inc_gds_allocation_failure(FailureReason::ALIGNMENT);
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (saw_capacity_failure) {
+        metrics.inc_gds_allocation_failure(FailureReason::CAPACITY);
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    metrics.inc_gds_allocation_failure(FailureReason::SEGMENT_UNAVAILABLE);
+    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::ReleaseReplica(
+    const GdsSsdReplicaMeta& meta) {
+    GdsSsdAllocationKey key{meta.segment_id, meta.offset};
+    auto allocation_it = gds_segment_manager_->allocation_records_.find(key);
+    if (allocation_it == gds_segment_manager_->allocation_records_.end()) {
+        LOG(WARNING) << "GDS SSD release: allocation not found, segment_id="
+                     << meta.segment_id << ", offset=" << meta.offset;
+        return ErrorCode::INVALID_REPLICA;
+    }
+
+    const auto& stored_meta = allocation_it->second.meta;
+    if (stored_meta.object_size != meta.object_size ||
+        stored_meta.block_size != meta.block_size ||
+        stored_meta.allocation_alignment != meta.allocation_alignment ||
+        stored_meta.segment_name != meta.segment_name) {
+        LOG(WARNING) << "GDS SSD release: meta mismatch, segment_id="
+                     << meta.segment_id << ", offset=" << meta.offset;
+        return ErrorCode::INVALID_REPLICA;
+    }
+
+    if (allocation_it->second.committed) {
+        MasterMetricManager::instance().dec_gds_used_size(
+            stored_meta.segment_name,
+            static_cast<int64_t>(stored_meta.object_size));
+    } else {
+        MasterMetricManager::instance().dec_gds_pending_size(
+            stored_meta.segment_name,
+            static_cast<int64_t>(stored_meta.object_size));
+    }
+    gds_segment_manager_->allocation_records_.erase(allocation_it);
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::CommitReplicas(
+    const std::vector<GdsSsdReplicaMeta>& replicas) {
+    std::vector<GdsSsdAllocationRecord*> records;
+    records.reserve(replicas.size());
+    std::unordered_set<GdsSsdAllocationKey, GdsSsdAllocationKeyHash>
+        unique_keys;
+
+    for (const auto& meta : replicas) {
+        GdsSsdAllocationKey key{meta.segment_id, meta.offset};
+        if (!unique_keys.insert(key).second) {
+            continue;
+        }
+        auto allocation_it =
+            gds_segment_manager_->allocation_records_.find(key);
+        if (allocation_it ==
+            gds_segment_manager_->allocation_records_.end()) {
+            LOG(WARNING) << "GDS SSD commit: allocation not found, segment_id="
+                         << meta.segment_id << ", offset=" << meta.offset;
+            return ErrorCode::INVALID_REPLICA;
+        }
+
+        const auto& stored_meta = allocation_it->second.meta;
+        if (stored_meta.object_size != meta.object_size ||
+            stored_meta.block_size != meta.block_size ||
+            stored_meta.allocation_alignment != meta.allocation_alignment ||
+            stored_meta.segment_name != meta.segment_name) {
+            LOG(WARNING) << "GDS SSD commit: meta mismatch, segment_id="
+                         << meta.segment_id << ", offset=" << meta.offset;
+            return ErrorCode::INVALID_REPLICA;
+        }
+        records.push_back(&allocation_it->second);
+    }
+
+    for (auto* record : records) {
+        if (record->committed) {
+            continue;
+        }
+        MasterMetricManager::instance().dec_gds_pending_size(
+            record->meta.segment_name,
+            static_cast<int64_t>(record->meta.object_size));
+        MasterMetricManager::instance().inc_gds_used_size(
+            record->meta.segment_name,
+            static_cast<int64_t>(record->meta.object_size));
+        record->committed = true;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::RegisterAccessor(
+    const UUID& segment_id, const GdsSsdAccessor& accessor) {
+    auto segment_it = gds_segment_manager_->mounted_segments_.find(segment_id);
+    if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+        LOG(ERROR) << "GDS SSD accessor register: segment_id=" << segment_id
+                   << ", error=segment_not_found";
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+
+    auto& segment = segment_it->second.segment;
+    ErrorCode validation = ValidateGdsSsdAccessor(segment, accessor);
+    if (validation != ErrorCode::OK) {
+        return validation;
+    }
+
+    for (auto& existing : segment.accessors) {
+        if (existing.client_host == accessor.client_host) {
+            existing = accessor;
+            return ErrorCode::OK;
+        }
+    }
+    segment.accessors.push_back(accessor);
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::UnregisterAccessor(
+    const UUID& segment_id, const std::string& client_host) {
+    if (client_host.empty()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    auto segment_it = gds_segment_manager_->mounted_segments_.find(segment_id);
+    if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+
+    for (auto& accessor : segment_it->second.segment.accessors) {
+        if (accessor.client_host == client_host) {
+            accessor.alive = false;
+            return ErrorCode::OK;
+        }
+    }
+
+    // Unregister is idempotent so cleanup can be retried safely.
+    return ErrorCode::OK;
+}
+
+tl::expected<GdsSsdAccessor, ErrorCode>
+ScopedGdsSsdSegmentAccess::GetAccessor(
+    const UUID& segment_id, const std::string& client_host) const {
+    if (client_host.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto segment_it = gds_segment_manager_->mounted_segments_.find(segment_id);
+    if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+
+    for (const auto& accessor : segment_it->second.segment.accessors) {
+        if (accessor.client_host == client_host && accessor.alive) {
+            return accessor;
+        }
+    }
+    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::ResolveDescriptor(
+    const GdsSsdReplicaMeta& meta, const std::string& client_host,
+    GdsSsdDescriptor& descriptor) const {
+    auto segment_it = gds_segment_manager_->mounted_segments_.find(
+        meta.segment_id);
+    if (segment_it == gds_segment_manager_->mounted_segments_.end()) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+
+    const auto& mounted_segment = segment_it->second;
+    if (mounted_segment.status != SegmentStatus::OK) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    const auto& segment = mounted_segment.segment;
+    if (!meta.segment_name.empty() && meta.segment_name != segment.name) {
+        return ErrorCode::INVALID_REPLICA;
+    }
+    if (meta.block_size != segment.block_size ||
+        meta.allocation_alignment != segment.allocation_alignment ||
+        meta.object_size == 0 ||
+        meta.offset % segment.allocation_alignment != 0 ||
+        meta.object_size % segment.allocation_alignment != 0) {
+        return ErrorCode::INVALID_REPLICA;
+    }
+    uint64_t segment_end = 0;
+    uint64_t replica_end = 0;
+    if (!CheckedRangeEnd(segment.base, segment.size, segment_end) ||
+        !CheckedRangeEnd(meta.offset, meta.object_size, replica_end) ||
+        meta.offset < segment.base || replica_end > segment_end) {
+        return ErrorCode::INVALID_REPLICA;
+    }
+
+    for (const auto& accessor : segment.accessors) {
+        if (accessor.client_host == client_host && accessor.alive) {
+            descriptor.segment_id = meta.segment_id;
+            descriptor.segment_name = segment.name;
+            descriptor.segment_uri = accessor.segment_uri;
+            descriptor.offset = meta.offset;
+            descriptor.object_size = meta.object_size;
+            descriptor.block_size = meta.block_size;
+            descriptor.allocation_alignment = meta.allocation_alignment;
+            return ErrorCode::OK;
+        }
+    }
+    return ErrorCode::NO_AVAILABLE_HANDLE;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::GetMountedSegments(
+    std::vector<MountedGdsSsdSegmentSnapshot>& segments) const {
+    segments.clear();
+    segments.reserve(gds_segment_manager_->mounted_segments_.size());
+    for (const auto& [segment_id, mounted_segment] :
+         gds_segment_manager_->mounted_segments_) {
+        segments.push_back(MountedGdsSsdSegmentSnapshot{
+            .segment_id = segment_id,
+            .segment = mounted_segment.segment,
+            .status = mounted_segment.status,
+        });
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::GetAllSegments(
+    std::vector<std::string>& all_segments) {
+    all_segments.clear();
+    for (auto& segment : gds_segment_manager_->mounted_segments_) {
+        if (segment.second.status == SegmentStatus::OK) {
+            all_segments.push_back(segment.second.segment.name);
+        }
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedGdsSsdSegmentAccess::QuerySegments(
+    const std::string& segment, size_t& used, size_t& capacity) {
+    size_t total_used = 0;
+    size_t total_capacity = 0;
+    const auto& allocator_manager = gds_segment_manager_->allocator_manager_;
+    const auto& allocators = allocator_manager.getAllocators(segment);
+    if (allocators != nullptr) {
+        for (const auto& allocator : *allocators) {
+            total_used += allocator->size();
+            total_capacity += allocator->capacity();
+        }
+    }
+
+    if (total_capacity == 0) {
+        VLOG(1) << "GDS SSD segment query: segment=" << segment
+                << ", error=segment_not_found";
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+
+    used = total_used;
+    capacity = total_capacity;
+    return ErrorCode::OK;
+}
+
+void GdsSsdSegmentManager::GetMountedSegmentsSnapshot(
+    std::vector<MountedGdsSsdSegmentSnapshot>& segments) const {
+    std::shared_lock<std::shared_mutex> lock(segment_mutex_);
+    segments.clear();
+    segments.reserve(mounted_segments_.size());
+    for (const auto& [segment_id, mounted_segment] : mounted_segments_) {
+        segments.push_back(MountedGdsSsdSegmentSnapshot{
+            segment_id, mounted_segment.segment, mounted_segment.status});
+    }
+}
+
+GdsSsdSegmentManager::~GdsSsdSegmentManager() {
+    std::unique_lock<std::shared_mutex> lock(segment_mutex_);
+    for (const auto& entry : allocation_records_) {
+        const auto& record = entry.second;
+        if (record.committed) {
+            MasterMetricManager::instance().dec_gds_used_size(
+                record.meta.segment_name,
+                static_cast<int64_t>(record.meta.object_size));
+        } else {
+            MasterMetricManager::instance().dec_gds_pending_size(
+                record.meta.segment_name,
+                static_cast<int64_t>(record.meta.object_size));
+        }
+    }
+    for (const auto& entry : mounted_segments_) {
+        const auto& mounted_segment = entry.second;
+        MasterMetricManager::instance().dec_total_gds_capacity(
+            mounted_segment.segment.name,
+            static_cast<int64_t>(mounted_segment.segment.size));
     }
 }
 

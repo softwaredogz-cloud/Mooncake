@@ -14,6 +14,7 @@
 
 #include "tent/runtime/admission_queue.h"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,14 @@ QueueOwnerInput makeOwner(
     owner.request.target_offset = public_task_id * 4096;
     owner.request.length = length;
     owner.kind = kind;
+    return owner;
+}
+
+QueueOwnerInput makeGdsOwner(size_t public_task_id, size_t length,
+                             Request::OpCode opcode) {
+    auto owner = makeOwner(public_task_id, length);
+    owner.request.opcode = opcode;
+    owner.transport = GDS;
     return owner;
 }
 
@@ -113,6 +122,21 @@ TEST(AdmissionQueueTest, RejectsUnsupportedOwnerKindWithoutPartialAdmission) {
     ASSERT_EQ(status.code(), Status::Code::kOk);
     ASSERT_EQ(admitted_ids.size(), 1u);
     EXPECT_EQ(admitted_ids[0], 1u);
+}
+
+TEST(AdmissionQueueTest, RejectsUnsupportedOpcodeWithoutPartialAdmission) {
+    LocalTransferAdmissionQueue queue({4, 128, 0, 0});
+    std::vector<QueueOwnerId> admitted_ids{99};
+    auto invalid_owner = makeOwner(0, 16);
+    invalid_owner.request.opcode = static_cast<Request::OpCode>(99);
+
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 1, {std::move(invalid_owner)}), admitted_ids);
+
+    EXPECT_EQ(status.code(), Status::Code::kInvalidArgument);
+    EXPECT_TRUE(admitted_ids.empty());
+    EXPECT_EQ(queue.outstandingOwners(), 0u);
+    EXPECT_EQ(queue.outstandingBytes(), 0u);
 }
 
 TEST(AdmissionQueueTest, RejectsCapacityExceededWithoutPartialAdmission) {
@@ -249,6 +273,215 @@ TEST(AdmissionQueueTest, KeepsAdmissionOrderForDispatch) {
     auto picked = queue.pickForDispatch(2, 70);
 
     EXPECT_EQ(picked, expected_ids);
+}
+
+TEST(AdmissionQueueTest, ReportsCapacityByOwnerClass) {
+    LocalTransferAdmissionQueue queue({4, 100, 1, 25});
+    std::vector<QueueOwnerId> admitted_ids;
+
+    auto user_capacity = queue.availableCapacity(QueueOwnerKind::User);
+    EXPECT_EQ(user_capacity.owners, 3u);
+    EXPECT_EQ(user_capacity.bytes, 75u);
+    auto staging_capacity =
+        queue.availableCapacity(QueueOwnerKind::StagingInternal);
+    EXPECT_EQ(staging_capacity.owners, 4u);
+    EXPECT_EQ(staging_capacity.bytes, 100u);
+
+    ASSERT_TRUE(
+        queue.tryAdmit(makeSubmit(1, 1, {makeOwner(0, 40)}), admitted_ids)
+            .ok());
+    user_capacity = queue.availableCapacity(QueueOwnerKind::User);
+    EXPECT_EQ(user_capacity.owners, 2u);
+    EXPECT_EQ(user_capacity.bytes, 35u);
+    staging_capacity =
+        queue.availableCapacity(QueueOwnerKind::StagingInternal);
+    EXPECT_EQ(staging_capacity.owners, 3u);
+    EXPECT_EQ(staging_capacity.bytes, 60u);
+}
+
+TEST(AdmissionQueueTest, UsesReadSlotsAndOneContendedWriteSlot) {
+    LocalTransferAdmissionQueue queue({4, 128, 0, 0});
+    std::vector<QueueOwnerId> admitted_ids;
+
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 4,
+                   {makeGdsOwner(0, 16, Request::WRITE),
+                    makeGdsOwner(1, 16, Request::READ),
+                    makeGdsOwner(2, 16, Request::WRITE),
+                    makeGdsOwner(3, 16, Request::READ)}),
+        admitted_ids);
+
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+    auto picked = queue.pickForDispatch(4, 64);
+    ASSERT_EQ(picked.size(), 3u);
+    EXPECT_EQ(std::count(picked.begin(), picked.end(), 2u), 1);
+    EXPECT_EQ(std::count(picked.begin(), picked.end(), 4u), 1);
+    const bool dispatched_first_write =
+        std::count(picked.begin(), picked.end(), 1u) == 1;
+    const bool dispatched_second_write =
+        std::count(picked.begin(), picked.end(), 3u) == 1;
+    EXPECT_NE(dispatched_first_write, dispatched_second_write);
+    for (const auto owner_id : picked) {
+        ASSERT_TRUE(queue.complete(owner_id, COMPLETED).ok());
+    }
+    const auto second = queue.pickForDispatch(4, 64);
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_TRUE(second.front() == 1u || second.front() == 3u);
+    EXPECT_NE(second.front() == 1u, dispatched_first_write);
+}
+
+TEST(AdmissionQueueTest, FixedModeReservesOneWriteTokenUnderContention) {
+    LocalTransferAdmissionQueue queue({32, 1024, 0, 0});
+    std::vector<QueueOwnerInput> owners;
+    owners.push_back(makeGdsOwner(0, 16, Request::WRITE));
+    for (size_t task_id = 1; task_id <= 17; ++task_id) {
+        owners.push_back(makeGdsOwner(task_id, 16, Request::READ));
+    }
+
+    std::vector<QueueOwnerId> admitted_ids;
+    const size_t owner_count = owners.size();
+    auto status = queue.tryAdmit(
+        makeSubmit(1, owner_count, std::move(owners)), admitted_ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    const auto picked = queue.pickForDispatch(owner_count, 1024);
+    ASSERT_EQ(picked.size(), 16u);
+    EXPECT_EQ(std::count(picked.begin(), picked.end(), 1u), 1);
+}
+
+TEST(AdmissionQueueTest, RestoresContendedWriteFloorBeforeRefillingRead) {
+    LocalTransferAdmissionQueue queue({64, 4096, 0, 0});
+    std::vector<QueueOwnerInput> owners;
+    owners.push_back(makeGdsOwner(0, 16, Request::WRITE));
+    owners.push_back(makeGdsOwner(1, 16, Request::WRITE));
+    for (size_t task_id = 2; task_id < 20; ++task_id) {
+        owners.push_back(makeGdsOwner(task_id, 16, Request::READ));
+    }
+
+    std::vector<QueueOwnerId> admitted_ids;
+    const size_t owner_count = owners.size();
+    ASSERT_TRUE(
+        queue.tryAdmit(
+                 makeSubmit(1, owner_count, std::move(owners)),
+                 admitted_ids)
+            .ok());
+    const QueueOwnerId write0 = admitted_ids[0];
+    const QueueOwnerId write1 = admitted_ids[1];
+    const auto is_write = [&](QueueOwnerId owner_id) {
+        return owner_id == write0 || owner_id == write1;
+    };
+
+    const auto initial = queue.pickForDispatch(16, 4096, 16, 1);
+    ASSERT_EQ(initial.size(), 16u);
+    ASSERT_EQ(std::count_if(initial.begin(), initial.end(), is_write), 1);
+    const auto selected_write =
+        std::find_if(initial.begin(), initial.end(), is_write);
+    const auto selected_read = std::find_if(
+        initial.begin(), initial.end(),
+        [&](QueueOwnerId owner_id) { return !is_write(owner_id); });
+    ASSERT_NE(selected_write, initial.end());
+    ASSERT_NE(selected_read, initial.end());
+    ASSERT_TRUE(queue.complete(*selected_read, COMPLETED).ok());
+    ASSERT_TRUE(queue.complete(*selected_write, COMPLETED).ok());
+
+    const auto before_refill = queue.gdsSchedulerSnapshot();
+    ASSERT_EQ(before_refill.reserved_tokens[0], 14u);
+    ASSERT_EQ(before_refill.reserved_tokens[1], 0u);
+
+    const auto write_refill = queue.pickForDispatch(1, 4096, 1, 1);
+    ASSERT_EQ(write_refill.size(), 1u);
+    EXPECT_TRUE(is_write(write_refill.front()));
+
+    const auto read_refill = queue.pickForDispatch(1, 4096, 1, 1);
+    ASSERT_EQ(read_refill.size(), 1u);
+    EXPECT_FALSE(is_write(read_refill.front()));
+}
+
+TEST(AdmissionQueueTest, OutstandingReservationsBoundSharedWindow) {
+    LocalTransferAdmissionQueue queue({32, 1024, 0, 0});
+    std::vector<QueueOwnerInput> owners;
+    owners.push_back(makeGdsOwner(0, 32, Request::WRITE));
+    for (size_t task_id = 1; task_id <= 17; ++task_id) {
+        owners.push_back(makeGdsOwner(task_id, 16, Request::READ));
+    }
+
+    std::vector<QueueOwnerId> admitted_ids;
+    const size_t owner_count = owners.size();
+    auto status = queue.tryAdmit(
+        makeSubmit(1, owner_count, std::move(owners)), admitted_ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    const auto initial = queue.pickForDispatch(owner_count, 1024);
+    ASSERT_EQ(initial.size(), 16u);
+    EXPECT_TRUE(queue.pickForDispatch(owner_count, 1024).empty());
+
+    ASSERT_TRUE(queue.complete(initial.front(), COMPLETED).ok());
+    const auto refill = queue.pickForDispatch(owner_count, 1024);
+    ASSERT_EQ(refill.size(), 1u);
+}
+
+TEST(AdmissionQueueTest, GdsReadPriorityDoesNotBypassEarlierNonGdsOwner) {
+    LocalTransferAdmissionQueue queue({3, 128, 0, 0});
+    std::vector<QueueOwnerId> admitted_ids;
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 3,
+                   {makeGdsOwner(0, 16, Request::WRITE), makeOwner(1, 16),
+                    makeGdsOwner(2, 16, Request::READ)}),
+        admitted_ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    const std::vector<QueueOwnerId> expected_ids{1, 2, 3};
+    EXPECT_EQ(queue.pickForDispatch(3, 48), expected_ids);
+}
+
+TEST(AdmissionQueueTest, ReportsWriteFloorMissBehindSequenceBarrier) {
+    LocalTransferAdmissionQueue queue({3, 128, 0, 0});
+    std::vector<QueueOwnerId> admitted_ids;
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 3,
+                   {makeGdsOwner(0, 16, Request::READ),
+                    makeOwner(1, 16),
+                    makeGdsOwner(2, 16, Request::WRITE)}),
+        admitted_ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    const auto picked = queue.pickForDispatch(1, 48, 1, 1);
+    ASSERT_EQ(picked.size(), 1u);
+    EXPECT_EQ(picked.front(), 1u);
+    const auto snapshot = queue.gdsSchedulerSnapshot();
+    EXPECT_EQ(snapshot.fixed_write_floor_needed, 1u);
+    EXPECT_EQ(snapshot.fixed_write_floor_dispatched, 0u);
+    EXPECT_EQ(snapshot.fixed_write_floor_blocked, 1u);
+    EXPECT_EQ(snapshot.gds_write_floor_missed, 1u);
+    EXPECT_EQ(snapshot.last_select_max_enqueue_sequence, 1u);
+}
+
+TEST(AdmissionQueueTest, EnforcesIndependentGdsDirectionBudgets) {
+    LocalTransferAdmissionQueue queue({8, 256, 0, 0});
+    std::vector<QueueOwnerId> admitted_ids;
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 6,
+                   {makeGdsOwner(0, 16, Request::READ),
+                    makeGdsOwner(1, 16, Request::READ),
+                    makeGdsOwner(2, 16, Request::READ),
+                    makeGdsOwner(3, 16, Request::WRITE),
+                    makeGdsOwner(4, 16, Request::WRITE),
+                    makeGdsOwner(5, 16, Request::WRITE)}),
+        admitted_ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    const auto picked = queue.pickForDispatch(6, 256, 2, 1);
+    ASSERT_EQ(picked.size(), 3u);
+    EXPECT_EQ(std::count_if(picked.begin(), picked.end(),
+                            [](QueueOwnerId owner_id) {
+                                return owner_id >= 1 && owner_id <= 3;
+                            }),
+              2);
+    EXPECT_EQ(std::count_if(picked.begin(), picked.end(),
+                            [](QueueOwnerId owner_id) {
+                                return owner_id >= 4 && owner_id <= 6;
+                            }),
+              1);
 }
 
 TEST(AdmissionQueueTest, RequiresDispatchBeforeTerminalCompletion) {

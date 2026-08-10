@@ -18,8 +18,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +33,7 @@
 #include "tent/common/status.h"
 #include "tent/common/types.h"
 #include "tent/runtime/admission_queue.h"
+#include "tent/runtime/runtime_operation_timeline.h"
 #include "tent/runtime/transport.h"
 #include "tent/runtime/transport_selector.h"
 
@@ -52,6 +55,7 @@ struct TaskInfo {
     TransportType type{UNSPEC};
     int sub_task_id{-1};
     bool derived{false};          // merged by other tasks
+    bool runtime_admission_waiting{false};  // accepted, not active yet
     int xport_priority{0};        // transport priority (for fallback)
     int failover_count{0};        // number of failover attempts
     uint64_t device_mask{~0ULL};  // Device mask for quota allocation
@@ -218,6 +222,10 @@ class TransferEngineImpl {
     Status enqueuePreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
                                  QueueOwnerKind owner_kind);
 
+    // Moves as many deferred owners as current owner/byte capacity permits
+    // into LocalTransferAdmissionQueue. Caller holds progress_mutex_.
+    Status admitWaitingOwners();
+
     bool shouldQueueSubmit(const PreparedSubmit& prepared,
                            QueueOwnerKind owner_kind) const;
 
@@ -238,14 +246,27 @@ class TransferEngineImpl {
 
     void notifyRuntimeQueueReady();
 
-    Status dispatchQueuedOwner(QueueOwnerId owner_id);
+    Status dispatchQueuedOwners(const std::vector<QueueOwnerId>& owner_ids);
 
     Status markQueuedOwnerSubmitted(QueueOwnerId owner_id);
 
     Status finishQueuedOwner(QueueOwnerId owner_id,
+                             size_t actual_transferred_bytes,
                              TransferStatusEnum terminal_status);
 
     Status retireQueueForBatch(Batch* batch);
+
+    void updateRuntimeQueueMetrics();
+
+    void recordRuntimeQueueWaitSummary(bool read,
+                                       double queue_wait_seconds);
+
+    void recordRuntimeQueueCompletionSummary(
+        bool read, size_t bytes, TransferStatusEnum terminal_status,
+        double total_latency_seconds);
+
+    void maybeLogRuntimeQueueSummary(
+        std::chrono::steady_clock::time_point now);
 
     Status pollTaskStatus(Batch* batch, size_t task_id,
                           TransferStatus& task_status);
@@ -296,6 +317,23 @@ class TransferEngineImpl {
         QueueLimits limits{};
         size_t max_dispatch_owners{0};
         size_t max_dispatch_bytes{0};
+        // Owners not yet admitted are bounded separately from the active
+        // admission queue. This lets a large public submit stream through the
+        // smaller active window without allowing an unbounded deferred list.
+        size_t max_waiting_owners{0};
+        size_t max_waiting_bytes{0};
+        // Directional caps apply to GDS owners only. All transports still
+        // share the global owner/byte window above.
+        size_t max_dispatch_read_owners{0};
+        size_t max_dispatch_write_owners{0};
+        GdsOperationSchedulerConfig gds_scheduler{};
+        bool gds_write_boost_enabled{false};
+        GdsWriteBoostConfig gds_write_boost{};
+        size_t gds_write_boost_backlog_threshold{16};
+        double gds_write_boost_queue_p99_us{50000.0};
+        double gds_write_boost_read_p99_us{75000.0};
+        size_t gds_segment_max_requests{8};
+        size_t gds_segment_max_bytes{16UL << 20};
         std::chrono::microseconds progress_fallback_interval{50000};
     };
 
@@ -304,7 +342,36 @@ class TransferEngineImpl {
         size_t owner_task_id{0};
         std::vector<size_t> public_task_ids;
         size_t byte_charge{0};
+        QueuePhysicalPlan physical_plan{};
+        size_t dispatch_token_charge{0};
+        std::chrono::steady_clock::time_point enqueue_time{};
+        TransportType initial_transport{UNSPEC};
         bool in_dispatch_window{false};
+        bool gds_read_in_dispatch{false};
+        bool gds_write_in_dispatch{false};
+    };
+
+    struct AdmissionWaitingOwner {
+        Batch* batch{nullptr};
+        uint64_t batch_token{0};
+        size_t owner_task_id{0};
+        std::vector<size_t> derived_task_ids;
+        size_t byte_charge{0};
+        QueuePhysicalPlan physical_plan{};
+        std::chrono::steady_clock::time_point enqueue_time{};
+        TransportType initial_transport{UNSPEC};
+        QueueOwnerKind kind{QueueOwnerKind::User};
+    };
+
+    struct RuntimeQueueSummaryDirection {
+        size_t dispatches{0};
+        size_t completions{0};
+        size_t failures{0};
+        size_t bytes{0};
+        size_t queue_wait_samples_seen{0};
+        size_t total_latency_samples_seen{0};
+        std::vector<double> queue_wait_us;
+        std::vector<double> total_latency_us;
     };
 
    private:
@@ -338,13 +405,42 @@ class TransferEngineImpl {
     std::unordered_map<QueueOwnerId, QueuedOwnerState> queued_owners_;
     size_t dispatch_inflight_owners_{0};
     size_t dispatch_inflight_bytes_{0};
+    size_t dispatch_inflight_read_ios_{0};
+    size_t dispatch_inflight_write_ios_{0};
+    // Owners waiting in a large submit but not yet admitted. They are kept
+    // outside LocalTransferAdmissionQueue until capacity is released, so the
+    // configured outstanding limits remain hard bounds.
+    size_t admission_waiting_owners_{0};
+    size_t admission_waiting_bytes_{0};
+    size_t admission_waiting_gds_reads_{0};
+    size_t admission_waiting_gds_writes_{0};
+    std::deque<AdmissionWaitingOwner> admission_waiting_queue_;
+    static constexpr size_t kMaxConsecutiveAdmissionReads = 16;
+    size_t consecutive_admission_read_owners_{0};
     uint64_t next_batch_token_{1};
+    std::array<RuntimeQueueSummaryDirection, 2> runtime_queue_summary_;
+    std::unordered_map<uint64_t, RuntimeOperationTimeline>
+        runtime_operation_timelines_;
+    GdsWriteBoostController gds_write_boost_controller_;
+    std::chrono::steady_clock::time_point
+        runtime_queue_summary_started_at_{};
+    size_t runtime_queue_window_max_read_budget_{0};
+    size_t runtime_queue_window_max_write_budget_{0};
+    uint64_t runtime_queue_write_starvation_windows_{0};
+    size_t consecutive_runtime_queue_write_starvation_windows_{0};
 
     // Guards alive_batches_ and serializes pollTaskStatus /
     // updateTaskStatusAfterPoll / lazyFreeBatch against the optional
     // ProgressWorker thread. Recursive because freeBatch -> lazyFreeBatch ->
     // getTransferStatus can re-enter on the same thread. See issue #2116.
     std::recursive_mutex progress_mutex_;
+    // Submitters wait here when the bounded pre-admission backlog is full.
+    // Capacity release wakes them without turning transient pressure into a
+    // whole-batch TooManyRequests failure.
+    std::condition_variable_any admission_waiting_capacity_cv_;
+    bool runtime_queue_stopping_{false};
+    uint64_t next_admission_waiter_ticket_{1};
+    std::deque<uint64_t> admission_waiter_tickets_;
     std::unordered_set<BatchID> alive_batches_;
     std::unique_ptr<ProgressWorker> progress_worker_;
 };

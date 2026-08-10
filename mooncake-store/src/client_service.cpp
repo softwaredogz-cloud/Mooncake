@@ -129,10 +129,13 @@ std::optional<ContiguousSliceRange> GetContiguousSliceRange(
 struct ReplicaTransferSummary {
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
+    size_t allocated_gds_replicas = 0;
     size_t successful_memory_transfers = 0;
     size_t successful_nof_transfers = 0;
+    size_t successful_gds_transfers = 0;
     size_t failed_memory_transfers = 0;
     size_t failed_nof_transfers = 0;
+    size_t failed_gds_transfers = 0;
     ErrorCode first_error = ErrorCode::OK;
 
     void RecordAllocatedReplica(const Replica::Descriptor& replica) {
@@ -140,6 +143,8 @@ struct ReplicaTransferSummary {
             ++allocated_memory_replicas;
         } else if (replica.is_nof_replica()) {
             ++allocated_nof_replicas;
+        } else if (replica.is_gds_ssd_replica()) {
+            ++allocated_gds_replicas;
         }
     }
 
@@ -148,6 +153,8 @@ struct ReplicaTransferSummary {
             ++successful_memory_transfers;
         } else if (replica_type == ReplicaType::NOF_SSD) {
             ++successful_nof_transfers;
+        } else if (replica_type == ReplicaType::GDS_SSD) {
+            ++successful_gds_transfers;
         }
     }
 
@@ -156,6 +163,8 @@ struct ReplicaTransferSummary {
             ++failed_memory_transfers;
         } else if (replica_type == ReplicaType::NOF_SSD) {
             ++failed_nof_transfers;
+        } else if (replica_type == ReplicaType::GDS_SSD) {
+            ++failed_gds_transfers;
         }
         if (first_error == ErrorCode::OK) {
             first_error = error;
@@ -165,19 +174,21 @@ struct ReplicaTransferSummary {
 
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                                   const ReplicaTransferSummary& summary) {
-    if (config.nof_replica_num == 0) {
-        return summary.allocated_memory_replicas > 0;
+    if (config.nof_replica_num == 0 && config.gds_replica_num == 0) {
+        return summary.allocated_memory_replicas == config.replica_num &&
+               summary.allocated_memory_replicas > 0;
     }
     if (DetermineReplicaWriteMode(config) ==
-        ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
+            ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA &&
+        config.gds_replica_num == 0) {
         return summary.allocated_memory_replicas +
                    summary.allocated_nof_replicas >
                0;
     }
     return summary.allocated_memory_replicas == config.replica_num &&
-           summary.allocated_nof_replicas == config.nof_replica_num;
+           summary.allocated_nof_replicas == config.nof_replica_num &&
+           summary.allocated_gds_replicas == config.gds_replica_num;
 }
-
 // success describes whether the overall put should succeed. Reliable modes
 // require all allocated replicas to complete. Flexible dual-replica mode only
 // requires one replica type to succeed, so success may be true while
@@ -201,8 +212,11 @@ FinalizeDecision DetermineFinalizeDecision(
                 summary.allocated_memory_replicas &&
             summary.successful_nof_transfers ==
                 summary.allocated_nof_replicas &&
+            summary.successful_gds_transfers ==
+                summary.allocated_gds_replicas &&
             summary.failed_memory_transfers == 0 &&
-            summary.failed_nof_transfers == 0;
+            summary.failed_nof_transfers == 0 &&
+            summary.failed_gds_transfers == 0;
         if (allocation_satisfied && all_transfers_succeeded) {
             return {.end_type = ReplicaType::ALL,
                     .revoke_type = std::nullopt,
@@ -247,6 +261,20 @@ FinalizeDecision DetermineFinalizeDecision(
             .error = summary.first_error == ErrorCode::OK
                          ? ErrorCode::NO_AVAILABLE_HANDLE
                          : summary.first_error};
+}
+
+bool GdsSsdSegmentMetadataMatches(const GdsSsdSegment& existing,
+                                  const GdsSsdSegment& requested) {
+    if (existing.base != requested.base || existing.size != requested.size ||
+        existing.block_size != requested.block_size ||
+        existing.allocation_alignment != requested.allocation_alignment ||
+        existing.metadata_reserved_bytes != requested.metadata_reserved_bytes ||
+        existing.namespace_id != requested.namespace_id) {
+        LOG(ERROR) << "GDS SSD segment metadata mismatch: name="
+                   << requested.name;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -554,6 +582,10 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
         if (err != ErrorCode::OK) {
             return err;
         }
+        auto ping_result = master_client_.Ping(host_id_);
+        if (!ping_result) {
+            return ping_result.error();
+        }
         direct_master_address_ = master_server_entry;
         {
             std::lock_guard<std::mutex> lock(leader_switch_mutex_);
@@ -584,6 +616,11 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     if (err != ErrorCode::OK) {
         last_ping_success_.store(false);
         return err;
+    }
+    auto ping_result = master_client_.Ping(host_id_);
+    if (!ping_result) {
+        last_ping_success_.store(false);
+        return ping_result.error();
     }
 
     current_master_view_ = target_view;
@@ -874,11 +911,13 @@ void Client::InitTransferSubmitter() {
         GetConfiguredNumaSocketId().value_or(GetCurrentNumaSocketId());
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
-        metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id);
+        metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
+        metrics_ ? &metrics_->gds_transfer_metric : nullptr);
 #else
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
-        metrics_ ? &metrics_->transfer_metric : nullptr);
+        metrics_ ? &metrics_->transfer_metric : nullptr, 0,
+        metrics_ ? &metrics_->gds_transfer_metric : nullptr);
 #endif
 }
 
@@ -976,6 +1015,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to initialize local hot cache";
     }
+
+    client->EnsureStorageControlPlaneStarted();
 
     return client;
 }
@@ -1109,6 +1150,102 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
     auto result =
         master_client_.BatchReplicaClear(object_keys, client_id, segment_name);
     return result;
+}
+
+tl::expected<void, ErrorCode> Client::RegisterGdsSsdSegment(
+    const GdsSsdSegment& segment) {
+    if (segment.name.empty() || segment.size == 0 || segment.block_size == 0 ||
+        segment.allocation_alignment == 0 || segment.namespace_id.empty() ||
+        segment.accessors.size() != 1) {
+        LOG(ERROR) << "Invalid GDS SSD segment registration request";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    const auto& accessor = segment.accessors.front();
+    if (accessor.client_host.empty() || accessor.segment_uri.empty() ||
+        accessor.namespace_id.empty() || accessor.size == 0 ||
+        accessor.block_size != segment.block_size ||
+        accessor.allocation_alignment != segment.allocation_alignment ||
+        accessor.namespace_id != segment.namespace_id) {
+        LOG(ERROR) << "Invalid GDS SSD accessor registration request";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto segments_result = master_client_.GetAllGdsSsdSegments();
+    if (!segments_result) {
+        LOG(ERROR) << "Failed to query GDS SSD segments: "
+                   << toString(segments_result.error());
+        return tl::unexpected(segments_result.error());
+    }
+
+    for (const auto& existing : segments_result.value()) {
+        if (existing.name != segment.name) {
+            continue;
+        }
+        if (!GdsSsdSegmentMetadataMatches(existing, segment)) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        auto result = master_client_.RegisterGdsSsdAccessor(
+            existing.id, accessor);
+        if (!result) {
+            LOG(ERROR) << "Failed to register GDS SSD accessor: "
+                       << toString(result.error());
+        }
+        return result;
+    }
+
+    auto result = master_client_.MountGdsSsdSegment(segment);
+    if (!result) {
+        LOG(ERROR) << "Failed to mount GDS SSD segment: "
+                   << toString(result.error());
+    }
+    return result;
+}
+
+tl::expected<void, ErrorCode> Client::UnregisterGdsSsdSegment(
+    const std::string& segment_name, const std::string& client_host) {
+    if (segment_name.empty() || client_host.empty()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto segments_result = master_client_.GetAllGdsSsdSegments();
+    if (!segments_result) {
+        LOG(ERROR) << "Failed to query GDS SSD segments: "
+                   << toString(segments_result.error());
+        return tl::unexpected(segments_result.error());
+    }
+
+    for (const auto& segment : segments_result.value()) {
+        if (segment.name != segment_name) {
+            continue;
+        }
+        for (const auto& accessor : segment.accessors) {
+            if (accessor.client_host != client_host) {
+                continue;
+            }
+            if (!accessor.alive) {
+                return {};
+            }
+            auto result = master_client_.UnregisterGdsSsdAccessor(
+                segment.id, client_host);
+            if (!result) {
+                LOG(ERROR) << "Failed to unregister GDS SSD accessor: "
+                           << toString(result.error());
+            }
+            return result;
+        }
+        LOG(WARNING) << "GDS SSD accessor not found for segment="
+                     << segment_name << ", client_host=" << client_host;
+        return {};
+    }
+
+    LOG(WARNING) << "GDS SSD segment not found: " << segment_name;
+    return {};
+}
+
+tl::expected<std::vector<GdsSsdSegment>, ErrorCode>
+Client::GetAllGdsSsdSegments() {
+    return master_client_.GetAllGdsSsdSegments();
 }
 
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
@@ -1372,6 +1509,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::tuple<size_t, std::string, TransferFuture,
                            Replica::Descriptor, bool>>
         pending_transfers;
+    std::vector<Replica::Descriptor> gds_replicas;
+    std::vector<std::vector<Slice>> gds_slices;
+    std::vector<size_t> gds_result_indices;
+    std::vector<std::string> gds_keys;
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
     // Record batch get transfer latency (Submit + Wait)
     auto t0_batch_get = std::chrono::steady_clock::now();
@@ -1411,6 +1552,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             }
         }
 
+        if (replica.is_gds_ssd_replica()) {
+            gds_replicas.emplace_back(replica);
+            gds_slices.emplace_back(slices_it->second);
+            gds_result_indices.emplace_back(i);
+            gds_keys.emplace_back(key);
+            continue;
+        }
+
         // Submit transfer operation asynchronously
         std::optional<TransferFuture> future;
         if (replica.is_nof_replica()) {
@@ -1443,6 +1592,36 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
         pending_transfers.emplace_back(i, key, std::move(*future), replica,
                                        cache_used);
+    }
+
+    if (!gds_replicas.empty()) {
+        auto future = transfer_submitter_->submitGdsSsdBatch(
+            gds_replicas, gds_slices, TransferRequest::READ);
+        ErrorCode batch_result = ErrorCode::TRANSFER_FAIL;
+        if (future.has_value()) batch_result = future->get();
+
+        if (batch_result != ErrorCode::OK) {
+            LOG(ERROR) << "Batched GDS transfer failed: key_count="
+                       << gds_keys.size() << ", error="
+                       << static_cast<int>(batch_result)
+                       << ". See the preceding TENT GDS error for the "
+                          "physical I/O cause.";
+        }
+
+        for (size_t i = 0; i < gds_result_indices.size(); ++i) {
+            const size_t index = gds_result_indices[i];
+            const auto& key = gds_keys[i];
+            if (batch_result != ErrorCode::OK) {
+                results[index] = tl::unexpected(batch_result);
+                continue;
+            }
+
+            results[index] = {};
+            VLOG(1) << "Batched GDS transfer completed for key: " << key;
+            if (hot_cache_ && ShouldAdmitToHotCache(key, false)) {
+                ProcessSlicesAsync(key, gds_slices[i], gds_replicas[i]);
+            }
+        }
     }
 
     // Wait for all transfers to complete
@@ -1588,11 +1767,14 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     for (const auto& replica : start_result.value()) {
-        if (replica.is_memory_replica() || replica.is_nof_replica()) {
+        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            replica.is_gds_ssd_replica()) {
             // Transfer data using allocated handles from all replicas
             const auto replica_type = replica.is_memory_replica()
                                           ? ReplicaType::MEMORY
-                                          : ReplicaType::NOF_SSD;
+                                          : (replica.is_nof_replica()
+                                                 ? ReplicaType::NOF_SSD
+                                                 : ReplicaType::GDS_SSD);
             ErrorCode transfer_err = TransferWrite(replica, slices);
             if (transfer_err != ErrorCode::OK) {
                 transfer_summary.RecordFailure(replica_type, transfer_err);
@@ -1798,6 +1980,7 @@ class PutOperation {
 
     size_t requested_memory_replicas = 0;
     size_t requested_nof_replicas = 0;
+    size_t requested_gds_replicas = 0;
     ReplicaTransferSummary transfer_summary;
 
     // Error context for debugging
@@ -1850,12 +2033,14 @@ class PutOperation {
     void InitializeRequestedReplicas(const ReplicateConfig& config) {
         requested_memory_replicas = config.replica_num;
         requested_nof_replicas = config.nof_replica_num;
+        requested_gds_replicas = config.gds_replica_num;
     }
 
     ReplicateConfig ToReplicateConfig() const {
         ReplicateConfig config;
         config.replica_num = requested_memory_replicas;
         config.nof_replica_num = requested_nof_replicas;
+        config.gds_replica_num = requested_gds_replicas;
         return config;
     }
 
@@ -2014,7 +2199,8 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops) {
         return;
     }
 
-    for (auto& op : ops) {
+    for (size_t op_index = 0; op_index < ops.size(); ++op_index) {
+        auto& op = ops[op_index];
         // Skip operations that already failed in previous stages
         if (op.IsResolved()) {
             continue;
@@ -2045,10 +2231,13 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops) {
         for (size_t replica_idx = 0; replica_idx < op.replicas.size();
              ++replica_idx) {
             const auto& replica = op.replicas[replica_idx];
-            if (replica.is_memory_replica() || replica.is_nof_replica()) {
-                const auto replica_type = replica.is_memory_replica()
-                                              ? ReplicaType::MEMORY
-                                              : ReplicaType::NOF_SSD;
+            if (replica.is_memory_replica() || replica.is_nof_replica() ||
+                replica.is_gds_ssd_replica()) {
+                const auto replica_type =
+                    replica.is_memory_replica()
+                        ? ReplicaType::MEMORY
+                        : (replica.is_nof_replica() ? ReplicaType::NOF_SSD
+                                                    : ReplicaType::GDS_SSD);
                 std::optional<TransferFuture> submit_result;
                 if (replica.is_nof_replica()) {
                     auto contiguous_range = GetContiguousSliceRange(op.slices);
@@ -2088,6 +2277,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops) {
         VLOG(1) << "Submitted " << op.pending_transfers.size()
                 << " transfers for key " << op.key;
     }
+
 }
 
 void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
@@ -2115,8 +2305,10 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
         VLOG(1) << "Transfers finished for key " << op.key << ", success(mem="
                 << op.transfer_summary.successful_memory_transfers
                 << ", nof=" << op.transfer_summary.successful_nof_transfers
+                << ", gds=" << op.transfer_summary.successful_gds_transfers
                 << "), fail(mem=" << op.transfer_summary.failed_memory_transfers
-                << ", nof=" << op.transfer_summary.failed_nof_transfers << ")";
+                << ", nof=" << op.transfer_summary.failed_nof_transfers
+                << ", gds=" << op.transfer_summary.failed_gds_transfers << ")";
     }
 }
 
@@ -2129,9 +2321,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     BatchFinalizeGroup end_all_group;
     BatchFinalizeGroup end_memory_group;
     BatchFinalizeGroup end_nof_group;
+    BatchFinalizeGroup end_gds_group;
     BatchFinalizeGroup revoke_all_group;
     BatchFinalizeGroup revoke_memory_group;
     BatchFinalizeGroup revoke_nof_group;
+    BatchFinalizeGroup revoke_gds_group;
 
     std::vector<size_t> pending_finalize_actions(ops.size(), 0);
     std::vector<bool> should_succeed(ops.size(), false);
@@ -2164,6 +2358,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                     break;
                 case ReplicaType::NOF_SSD:
                     add_group_entry(is_end ? end_nof_group : revoke_nof_group,
+                                    key, index);
+                    ++pending_finalize_actions[index];
+                    break;
+                case ReplicaType::GDS_SSD:
+                    add_group_entry(is_end ? end_gds_group : revoke_gds_group,
                                     key, index);
                     ++pending_finalize_actions[index];
                     break;
@@ -2263,9 +2462,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     process_end_group(end_all_group, ReplicaType::ALL);
     process_end_group(end_memory_group, ReplicaType::MEMORY);
     process_end_group(end_nof_group, ReplicaType::NOF_SSD);
+    process_end_group(end_gds_group, ReplicaType::GDS_SSD);
     process_revoke_group(revoke_all_group, ReplicaType::ALL);
     process_revoke_group(revoke_memory_group, ReplicaType::MEMORY);
     process_revoke_group(revoke_nof_group, ReplicaType::NOF_SSD);
+    process_revoke_group(revoke_gds_group, ReplicaType::GDS_SSD);
 
     auto append_finalize_error_context = [&](PutOperation& op, size_t index) {
         if (finalize_rpc_errors[index].has_value()) {
@@ -2430,6 +2631,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     results.reserve(ops.size());
 
     int no_available_handle_count = 0;
+    size_t batched_gds_failure_count = 0;
+    std::string first_batched_gds_failure_key;
+    std::string first_batched_gds_failure_context;
     for (const auto& op : ops) {
         // With the new structure, result is always set (never nullopt)
         results.emplace_back(op.result);
@@ -2445,6 +2649,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
             }
             if (op.result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
                 no_available_handle_count++;
+            } else if (op.failure_context &&
+                       op.failure_context->find(
+                           "Batched GDS transfer failed") == 0) {
+                ++batched_gds_failure_count;
+                if (first_batched_gds_failure_key.empty()) {
+                    first_batched_gds_failure_key = op.key;
+                    first_batched_gds_failure_context = *op.failure_context;
+                }
             } else {
                 LOG(ERROR) << "Operation for key " << op.key
                            << " failed: " << toString(op.result.error())
@@ -2460,6 +2672,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     if (no_available_handle_count > 0) {
         LOG(WARNING) << "BatchPut failed for " << no_available_handle_count
                      << " keys" << PUT_NO_SPACE_HELPER_STR;
+    }
+    if (batched_gds_failure_count > 0) {
+        LOG(ERROR) << "BatchPut GDS transfer failed: failed_keys="
+                   << batched_gds_failure_count
+                   << ", first_key=" << first_batched_gds_failure_key
+                   << " (" << first_batched_gds_failure_context << ")";
     }
 
     return results;
@@ -3512,6 +3730,9 @@ ErrorCode Client::TransferRead(const Replica::Descriptor& replica_descriptor,
     } else if (replica_descriptor.is_nof_replica()) {
         auto& nof_desc = replica_descriptor.get_nof_descriptor();
         total_size = nof_desc.buffer_descriptor.size_;
+    } else if (replica_descriptor.is_gds_ssd_replica()) {
+        auto& gds_desc = replica_descriptor.get_gds_ssd_descriptor();
+        total_size = gds_desc.object_size;
     } else if (replica_descriptor.is_disk_replica()) {
         auto& disk_desc = replica_descriptor.get_disk_descriptor();
         total_size = disk_desc.object_size;
@@ -3769,7 +3990,7 @@ void Client::StorageHeartbeatThreadMain() {
         }
 
         // Ping master
-        auto ping_result = master_client_.Ping();
+        auto ping_result = master_client_.Ping(host_id_);
         if (ping_result) {
             // Reset ping failure count
             ping_fail_count = 0;
@@ -3890,16 +4111,12 @@ void Client::StorageHeartbeatThreadMain() {
 ErrorCode Client::FindFirstCompleteReplica(
     const std::vector<Replica::Descriptor>& replica_list,
     Replica::Descriptor& replica) {
-    // Find the first complete replica
-    for (size_t i = 0; i < replica_list.size(); ++i) {
-        if (replica_list[i].status == ReplicaStatus::COMPLETE) {
-            replica = replica_list[i];
-            return ErrorCode::OK;
-        }
+    auto preferred = GetPreferredReplica(replica_list);
+    if (!preferred.has_value()) {
+        return ErrorCode::INVALID_REPLICA;
     }
-
-    // No complete replica found
-    return ErrorCode::INVALID_REPLICA;
+    replica = std::move(preferred.value());
+    return ErrorCode::OK;
 }
 
 tl::expected<Replica::Descriptor, ErrorCode> Client::GetPreferredReplica(
@@ -3907,10 +4124,6 @@ tl::expected<Replica::Descriptor, ErrorCode> Client::GetPreferredReplica(
     if (replica_list.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (mounted_segments_.empty() || replica_list.size() == 1) {
-        return replica_list[0];
-    }
-
     std::unordered_set<std::string> local_endpoints;
     {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
@@ -3921,7 +4134,8 @@ tl::expected<Replica::Descriptor, ErrorCode> Client::GetPreferredReplica(
 
     // Prefer local MEMORY replicas first
     for (const auto& rep : replica_list) {
-        if (rep.is_memory_replica()) {
+        if (rep.status == ReplicaStatus::COMPLETE &&
+            rep.is_memory_replica()) {
             const auto& mem_desc = rep.get_memory_descriptor();
             const std::string& endpoint =
                 mem_desc.buffer_descriptor.transport_endpoint_;
@@ -3931,9 +4145,28 @@ tl::expected<Replica::Descriptor, ErrorCode> Client::GetPreferredReplica(
         }
     }
 
+    // Then prefer GDS SSD replicas that the master resolved for this client.
+    for (const auto& rep : replica_list) {
+        if (rep.status == ReplicaStatus::COMPLETE &&
+            rep.is_gds_ssd_replica()) {
+            const auto& gds_desc = rep.get_gds_ssd_descriptor();
+            if (!gds_desc.segment_uri.empty()) {
+                return rep;
+            }
+        }
+    }
+
+    // Then prefer a remote MEMORY replica.
+    for (const auto& rep : replica_list) {
+        if (rep.status == ReplicaStatus::COMPLETE &&
+            rep.is_memory_replica()) {
+            return rep;
+        }
+    }
+
     // Then prefer local NOF_SSD replicas
     for (const auto& rep : replica_list) {
-        if (rep.is_nof_replica()) {
+        if (rep.status == ReplicaStatus::COMPLETE && rep.is_nof_replica()) {
             const auto& nof_desc = rep.get_nof_descriptor();
             const std::string& endpoint =
                 nof_desc.buffer_descriptor.transport_endpoint_;
@@ -3943,9 +4176,16 @@ tl::expected<Replica::Descriptor, ErrorCode> Client::GetPreferredReplica(
         }
     }
 
-    return replica_list[0];
+    // Finally preserve Master order among other completed replicas.
+    for (const auto& rep : replica_list) {
+        if (rep.status == ReplicaStatus::COMPLETE &&
+            (!rep.is_gds_ssd_replica() ||
+             !rep.get_gds_ssd_descriptor().segment_uri.empty())) {
+            return rep;
+        }
+    }
+    return tl::make_unexpected(ErrorCode::INVALID_REPLICA);
 }
-
 size_t Client::GetLocalHotCacheSizeFromEnv() {
     if (const char* ev_size = std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE")) {
         std::string ev_size_str(ev_size);

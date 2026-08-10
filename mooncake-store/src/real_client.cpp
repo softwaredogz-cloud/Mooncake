@@ -11,10 +11,12 @@
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "real_client.h"
@@ -48,6 +50,79 @@ DEFINE_int32(http_port, 9300,
 namespace mooncake {
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+std::atomic<uint64_t> gStoreGdsBatchGetToken{1};
+std::atomic<int64_t> gLastStoreGdsBatchGetStartUs{0};
+
+std::pair<uint64_t, int64_t> beginStoreGdsBatchGetTimeline(
+    std::chrono::steady_clock::time_point started_at) {
+    const auto start_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              started_at.time_since_epoch())
+                              .count();
+    const auto previous_start_us =
+        gLastStoreGdsBatchGetStartUs.exchange(start_us,
+                                              std::memory_order_relaxed);
+    const auto caller_interarrival_us =
+        previous_start_us > 0 && start_us > previous_start_us
+            ? start_us - previous_start_us
+            : 0;
+    return {gStoreGdsBatchGetToken.fetch_add(
+                1, std::memory_order_relaxed),
+            caller_interarrival_us};
+}
+
+void logStoreGdsBatchGetTimeline(
+    const char *api,
+    std::chrono::steady_clock::time_point started_at,
+    std::chrono::steady_clock::time_point metadata_done_at,
+    uint64_t first_gds_dispatch_delay_us, uint64_t gds_transfer_us,
+    size_t requested_keys, size_t gds_keys, uint64_t gds_bytes,
+    uint64_t store_operation_token, int64_t caller_interarrival_us,
+    const std::vector<tl::expected<int64_t, ErrorCode>> &results) {
+    if (gds_keys == 0) return;
+
+    const auto finished_at = std::chrono::steady_clock::now();
+    const auto metadata_query_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            metadata_done_at - started_at)
+            .count();
+    const auto total_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            finished_at - started_at)
+            .count();
+    const auto prepare_before_gds_us =
+        first_gds_dispatch_delay_us >
+                static_cast<uint64_t>(std::max<int64_t>(0, metadata_query_us))
+            ? first_gds_dispatch_delay_us -
+                  static_cast<uint64_t>(metadata_query_us)
+            : 0;
+    size_t successful_keys = 0;
+    for (const auto &result : results) {
+        if (result.has_value()) ++successful_keys;
+    }
+
+    LOG(INFO) << "Store GDS BatchGet timeline: api=" << api
+              << ", store_operation_token="
+              << store_operation_token
+              << ", requested_keys=" << requested_keys
+              << ", gds_keys=" << gds_keys
+              << ", gds_bytes=" << gds_bytes
+              << ", successful_keys=" << successful_keys
+              << ", failed_keys=" << results.size() - successful_keys
+              << ", caller_interarrival_us=" << caller_interarrival_us
+              << ", metadata_query_us=" << metadata_query_us
+              << ", prepare_before_gds_us=" << prepare_before_gds_us
+              << ", gds_transfer_us=" << gds_transfer_us
+              << ", post_gds_us="
+              << (total_us >
+                          static_cast<int64_t>(first_gds_dispatch_delay_us +
+                                               gds_transfer_us)
+                      ? total_us -
+                            static_cast<int64_t>(
+                                first_gds_dispatch_delay_us +
+                                gds_transfer_us)
+                      : 0)
+              << ", total_us=" << total_us;
+}
 
 #ifdef USE_ASCEND_DIRECT
 bool checkAcl(aclError result, const char *message) {
@@ -277,13 +352,13 @@ inline tl::expected<void, ErrorCode> scatter_host_to_maybe_device(
     return {};
 }
 
-// Select the best replica from a list: prefer local MEMORY, then any
-// MEMORY, then LOCAL_DISK, then DISK.  Master may return replicas in any
-// order, so we always scan.
+// Select the best replica from a list: local MEMORY, resolved GDS SSD, remote
+// MEMORY, NoF, LOCAL_DISK, then DISK. Master may return any order.
 inline const Replica::Descriptor *SelectBestReplica(
     const std::vector<Replica::Descriptor> &replicas,
     const std::unordered_set<std::string> &local_endpoints) {
     const Replica::Descriptor *first_memory = nullptr;
+    const Replica::Descriptor *first_gds = nullptr;
     const Replica::Descriptor *first_nof = nullptr;
     for (const auto &r : replicas) {
         if (r.status != ReplicaStatus::COMPLETE) continue;
@@ -294,6 +369,11 @@ inline const Replica::Descriptor *SelectBestReplica(
                 return &r;  // local MEMORY — best case
             }
             if (!first_memory) first_memory = &r;
+        } else if (r.is_gds_ssd_replica()) {
+            if (!r.get_gds_ssd_descriptor().segment_uri.empty() &&
+                !first_gds) {
+                first_gds = &r;
+            }
         } else if (r.is_nof_replica()) {
             if (local_endpoints.count(
                     r.get_nof_descriptor()
@@ -303,6 +383,7 @@ inline const Replica::Descriptor *SelectBestReplica(
             if (!first_nof) first_nof = &r;
         }
     }
+    if (first_gds) return first_gds;
     if (first_memory) return first_memory;
     if (first_nof) return first_nof;
 
@@ -324,6 +405,74 @@ inline const Replica::Descriptor *SelectBestReplica(
 inline QueryResult FilterQueryResult(const QueryResult &qr,
                                      const Replica::Descriptor &replica) {
     return QueryResult({replica}, qr.lease_timeout);
+}
+
+enum class BatchGetSelectedRoute { kMemory, kGds, kLocal, kUnsupported };
+
+struct BatchGetReplicaAvailability {
+    bool memory{false};
+    bool gds{false};
+    bool local{false};
+};
+
+inline BatchGetReplicaAvailability InspectBatchGetReplicaAvailability(
+    const std::vector<Replica::Descriptor> &replicas) {
+    BatchGetReplicaAvailability availability;
+    for (const auto &replica : replicas) {
+        if (replica.status != ReplicaStatus::COMPLETE) continue;
+        if (replica.is_memory_replica() || replica.is_nof_replica()) {
+            availability.memory = true;
+        } else if (replica.is_gds_ssd_replica() &&
+                   !replica.get_gds_ssd_descriptor().segment_uri.empty()) {
+            availability.gds = true;
+        } else if (replica.is_local_disk_replica() ||
+                   replica.is_disk_replica()) {
+            availability.local = true;
+        }
+    }
+    return availability;
+}
+
+inline BatchGetSelectedRoute ClassifyBatchGetSelectedRoute(
+    const Replica::Descriptor &replica) {
+    if (replica.is_gds_ssd_replica()) {
+        return BatchGetSelectedRoute::kGds;
+    }
+    if (replica.is_memory_replica() || replica.is_nof_replica()) {
+        return BatchGetSelectedRoute::kMemory;
+    }
+    if (replica.is_local_disk_replica() || replica.is_disk_replica()) {
+        return BatchGetSelectedRoute::kLocal;
+    }
+    return BatchGetSelectedRoute::kUnsupported;
+}
+
+inline void RecordBatchGetAvailability(
+    BatchGetLookupObservation &observation,
+    const BatchGetReplicaAvailability &availability) {
+    observation.available_memory_keys += availability.memory;
+    observation.available_gds_keys += availability.gds;
+    observation.available_local_keys += availability.local;
+}
+
+inline void RecordBatchGetSelectedRoute(
+    BatchGetLookupObservation &observation,
+    BatchGetSelectedRoute route, bool gds_available) {
+    switch (route) {
+        case BatchGetSelectedRoute::kMemory:
+            ++observation.selected_memory_keys;
+            observation.skipped_gds_due_memory_keys += gds_available;
+            break;
+        case BatchGetSelectedRoute::kGds:
+            ++observation.selected_gds_keys;
+            break;
+        case BatchGetSelectedRoute::kLocal:
+            ++observation.selected_local_keys;
+            observation.skipped_gds_due_local_keys += gds_available;
+            break;
+        case BatchGetSelectedRoute::kUnsupported:
+            break;
+    }
 }
 }  // namespace
 
@@ -3544,6 +3693,74 @@ RealClient::build_ranged_read_metadata_from_query_result(
 
 std::string RealClient::get_hostname() const { return local_hostname; }
 
+int RealClient::register_gds_ssd_segment(
+    const std::string &segment_name, const std::string &client_host,
+    const std::string &segment_uri, const std::string &namespace_id,
+    uint64_t base, uint64_t size, uint64_t device_size, uint64_t block_size,
+    uint64_t allocation_alignment, uint64_t metadata_reserved_bytes,
+    const std::vector<int32_t> &gpu_device_ids, int32_t numa_node) {
+    if (!client_) {
+        LOG(ERROR) << "GDS SSD register client is not initialized";
+        return to_py_ret(ErrorCode::INVALID_PARAMS);
+    }
+    if (segment_name.empty() || client_host.empty() || segment_uri.empty() ||
+        namespace_id.empty() || size == 0 || block_size == 0 ||
+        allocation_alignment == 0) {
+        LOG(ERROR) << "Invalid GDS SSD registration parameters";
+        return to_py_ret(ErrorCode::INVALID_PARAMS);
+    }
+    if (device_size == 0) {
+        device_size = size;
+    }
+
+    GdsSsdAccessor accessor;
+    accessor.client_host = client_host;
+    accessor.segment_uri = segment_uri;
+    accessor.namespace_id = namespace_id;
+    accessor.size = device_size;
+    accessor.block_size = block_size;
+    accessor.allocation_alignment = allocation_alignment;
+    accessor.gpu_device_ids = gpu_device_ids;
+    accessor.numa_node = numa_node;
+    accessor.alive = true;
+
+    GdsSsdSegment segment;
+    segment.id = generate_uuid();
+    segment.name = segment_name;
+    segment.base = base;
+    segment.size = size;
+    segment.block_size = block_size;
+    segment.allocation_alignment = allocation_alignment;
+    segment.metadata_reserved_bytes = metadata_reserved_bytes;
+    segment.namespace_id = namespace_id;
+    segment.accessors.push_back(std::move(accessor));
+
+    return to_py_ret(client_->RegisterGdsSsdSegment(segment));
+}
+
+int RealClient::unregister_gds_ssd_segment(
+    const std::string &segment_name, const std::string &client_host) {
+    if (!client_) {
+        LOG(ERROR) << "GDS SSD unregister client is not initialized";
+        return to_py_ret(ErrorCode::INVALID_PARAMS);
+    }
+    if (segment_name.empty() || client_host.empty()) {
+        LOG(ERROR) << "Invalid GDS SSD unregister parameters";
+        return to_py_ret(ErrorCode::INVALID_PARAMS);
+    }
+    return to_py_ret(client_->UnregisterGdsSsdSegment(segment_name,
+                                                       client_host));
+}
+
+tl::expected<std::vector<GdsSsdSegment>, ErrorCode>
+RealClient::list_gds_ssd_segments() {
+    if (!client_) {
+        LOG(ERROR) << "GDS SSD register client is not initialized";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return client_->GetAllGdsSsdSegments();
+}
+
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
@@ -4415,13 +4632,23 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
 
     const size_t num_keys = keys.size();
     std::vector<tl::expected<int64_t, ErrorCode>> results(num_keys);
+    BatchGetLookupObservation lookup_observation{
+        .calls = 1, .requested_keys = num_keys};
 
     if (num_keys == 0) {
+        client_->ObserveBatchGetLookup(lookup_observation);
         return results;
     }
 
     // Query metadata for all keys
     const auto query_results = client_->BatchQuery(keys);
+    const auto metadata_done_time = std::chrono::steady_clock::now();
+    size_t gds_key_count = 0;
+    uint64_t gds_bytes = 0;
+    uint64_t first_gds_dispatch_delay_us = 0;
+    uint64_t gds_transfer_us = 0;
+    uint64_t store_operation_token = 0;
+    int64_t caller_interarrival_us = 0;
 
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
@@ -4430,6 +4657,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         QueryResult query_result;
         std::vector<Slice> slices;
         uint64_t total_size;
+        bool selected_gds{false};
     };
     struct DiskKeyInfo {
         std::string key;
@@ -4452,16 +4680,23 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results[i] = tl::unexpected(error);
-            if (error != ErrorCode::OBJECT_NOT_FOUND &&
-                error != ErrorCode::REPLICA_IS_NOT_READY) {
+            if (error == ErrorCode::OBJECT_NOT_FOUND ||
+                error == ErrorCode::REPLICA_IS_NOT_READY) {
+                ++lookup_observation.metadata_miss_keys;
+            } else {
+                ++lookup_observation.query_error_keys;
                 LOG(ERROR) << "Query failed for key '" << key
                            << "': " << toString(error);
             }
             continue;
         }
+        ++lookup_observation.metadata_hit_keys;
 
         // Validate replica list
         auto query_result_values = query_results[i].value();
+        const auto availability = InspectBatchGetReplicaAvailability(
+            query_result_values.replicas);
+        RecordBatchGetAvailability(lookup_observation, availability);
         if (query_result_values.replicas.empty()) {
             LOG(ERROR) << "Empty replica list for key: " << key;
             results[i] = tl::unexpected(ErrorCode::INVALID_REPLICA);
@@ -4489,6 +4724,14 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                        << ", available=" << sizes[i];
             results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
             continue;
+        }
+        const auto selected_route =
+            ClassifyBatchGetSelectedRoute(replica);
+        RecordBatchGetSelectedRoute(
+            lookup_observation, selected_route, availability.gds);
+        if (replica.is_gds_ssd_replica()) {
+            ++gds_key_count;
+            gds_bytes += total_size;
         }
 
         if (replica.is_local_disk_replica()) {
@@ -4524,7 +4767,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
              .original_index = i,
              .query_result = FilterQueryResult(query_result_values, replica),
              .slices = std::move(key_slices),
-             .total_size = total_size});
+             .total_size = total_size,
+             .selected_gds = replica.is_gds_ssd_replica()});
 
         // Set success result (actual bytes transferred)
         results[i] = static_cast<int64_t>(total_size);
@@ -4533,6 +4777,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_operations.empty() &&
         disk_operations.empty()) {
+        client_->ObserveBatchGetLookup(lookup_observation);
         return results;
     }
 
@@ -4551,8 +4796,31 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
     if (!valid_operations.empty()) {
         // Execute batch transfer
+        const auto transfer_started_at = std::chrono::steady_clock::now();
+        if (gds_key_count != 0) {
+            std::tie(store_operation_token, caller_interarrival_us) =
+                beginStoreGdsBatchGetTimeline(start_time);
+            first_gds_dispatch_delay_us =
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        transfer_started_at - start_time)
+                        .count());
+        }
+        lookup_observation.gds_submit_attempt_keys +=
+            static_cast<uint64_t>(std::count_if(
+                valid_operations.begin(), valid_operations.end(),
+                [](const ValidKeyInfo &operation) {
+                    return operation.selected_gds;
+                }));
         const auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+        if (gds_key_count != 0) {
+            gds_transfer_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() -
+                    transfer_started_at)
+                    .count());
+        }
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
@@ -4563,6 +4831,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                 LOG(ERROR) << "BatchGet failed for key '" << op.key
                            << "': " << toString(error);
                 results[op.original_index] = tl::unexpected(error);
+                lookup_observation.gds_submit_failure_keys +=
+                    op.selected_gds;
             }
         }
     }
@@ -4696,6 +4966,12 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     //           << "us, with memory key count: " << valid_operations.size()
     //           << ", offload key count: " << offload_object_count;
 
+    logStoreGdsBatchGetTimeline(
+        "batch_get_into", start_time, metadata_done_time,
+        first_gds_dispatch_delay_us, gds_transfer_us, keys.size(),
+        gds_key_count, gds_bytes, store_operation_token,
+        caller_interarrival_us, results);
+    client_->ObserveBatchGetLookup(lookup_observation);
     return results;
 }
 
@@ -4878,6 +5154,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    const auto start_time = std::chrono::steady_clock::now();
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -4896,11 +5173,21 @@ RealClient::batch_get_into_multi_buffers_internal(
     const size_t num_keys = keys.size();
     std::vector<tl::expected<int64_t, ErrorCode>> results;
     results.reserve(num_keys);
+    BatchGetLookupObservation lookup_observation{
+        .calls = 1, .requested_keys = num_keys};
     if (num_keys == 0) {
+        client_->ObserveBatchGetLookup(lookup_observation);
         return results;
     }
     // Query metadata for all keys
     const auto query_results = client_->BatchQuery(keys);
+    const auto metadata_done_time = std::chrono::steady_clock::now();
+    size_t gds_key_count = 0;
+    uint64_t gds_bytes = 0;
+    uint64_t first_gds_dispatch_delay_us = 0;
+    uint64_t gds_transfer_us = 0;
+    uint64_t store_operation_token = 0;
+    int64_t caller_interarrival_us = 0;
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -4908,6 +5195,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         QueryResult query_result;
         std::vector<Slice> slices;
         uint64_t total_size;
+        bool selected_gds{false};
     };
 
     struct DiskKeyInfo {
@@ -4931,14 +5219,22 @@ RealClient::batch_get_into_multi_buffers_internal(
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results.emplace_back(tl::unexpected(error));
-            if (error != ErrorCode::OBJECT_NOT_FOUND) {
+            if (error == ErrorCode::OBJECT_NOT_FOUND ||
+                error == ErrorCode::REPLICA_IS_NOT_READY) {
+                ++lookup_observation.metadata_miss_keys;
+            } else {
+                ++lookup_observation.query_error_keys;
                 LOG(ERROR) << "Query failed for key '" << key
                            << "': " << toString(error);
             }
             continue;
         }
+        ++lookup_observation.metadata_hit_keys;
         // Validate replica list
         auto query_result_values = query_results[i].value();
+        const auto availability = InspectBatchGetReplicaAvailability(
+            query_result_values.replicas);
+        RecordBatchGetAvailability(lookup_observation, availability);
         if (query_result_values.replicas.empty()) {
             LOG(ERROR) << "Empty replica list for key: " << key;
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
@@ -4968,14 +5264,32 @@ RealClient::batch_get_into_multi_buffers_internal(
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }
+        const auto selected_route =
+            ClassifyBatchGetSelectedRoute(replica);
+        RecordBatchGetSelectedRoute(
+            lookup_observation, selected_route, availability.gds);
+        if (replica.is_gds_ssd_replica()) {
+            ++gds_key_count;
+            gds_bytes += total_size;
+        }
         // Create slices for this key's buffer
         const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica()) {
-            // MEMORY: RDMA from remote memory directly to GPU (GPUDirect).
+        if (replica.is_memory_replica() ||
+            replica.is_gds_ssd_replica()) {
+            // MEMORY and GDS_SSD both transfer directly to the supplied GPU
+            // slices. GDS requires the submitted total to equal object_size.
+            uint64_t remaining = total_size;
             for (size_t j = 0; j < buffers.size(); ++j) {
-                key_slices.emplace_back(Slice{buffers[j], sizes[j]});
+                const size_t slice_size = static_cast<size_t>(
+                    std::min<uint64_t>(remaining, sizes[j]));
+                if (slice_size != 0) {
+                    key_slices.emplace_back(
+                        Slice{buffers[j], slice_size});
+                    remaining -= slice_size;
+                }
+                if (remaining == 0) break;
             }
         } else if (replica.is_local_disk_replica() ||
                    replica.is_disk_replica()) {
@@ -5004,12 +5318,14 @@ RealClient::batch_get_into_multi_buffers_internal(
              .original_index = i,
              .query_result = FilterQueryResult(query_result_values, replica),
              .slices = std::move(key_slices),
-             .total_size = total_size});
+             .total_size = total_size,
+             .selected_gds = replica.is_gds_ssd_replica()});
         // Set success result (actual bytes transferred)
         results.emplace_back(static_cast<int64_t>(total_size));
     }
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty()) {
+        client_->ObserveBatchGetLookup(lookup_observation);
         return results;
     }
 
@@ -5025,10 +5341,33 @@ RealClient::batch_get_into_multi_buffers_internal(
             batch_query_results.push_back(op.query_result);
             batch_slices[op.key] = op.slices;
         }
+        lookup_observation.gds_submit_attempt_keys +=
+            static_cast<uint64_t>(std::count_if(
+                valid_operations.begin(), valid_operations.end(),
+                [](const ValidKeyInfo &operation) {
+                    return operation.selected_gds;
+                }));
 
+        const auto transfer_started_at = std::chrono::steady_clock::now();
+        if (gds_key_count != 0) {
+            std::tie(store_operation_token, caller_interarrival_us) =
+                beginStoreGdsBatchGetTimeline(start_time);
+            first_gds_dispatch_delay_us =
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        transfer_started_at - start_time)
+                        .count());
+        }
         auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices,
                               prefer_alloc_in_same_node);
+        if (gds_key_count != 0) {
+            gds_transfer_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() -
+                    transfer_started_at)
+                    .count());
+        }
 
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
             const auto &op = valid_operations[j];
@@ -5037,6 +5376,8 @@ RealClient::batch_get_into_multi_buffers_internal(
                 LOG(ERROR) << "BatchGet failed for key '" << op.key
                            << "': " << toString(error);
                 results[op.original_index] = tl::unexpected(error);
+                lookup_observation.gds_submit_failure_keys +=
+                    op.selected_gds;
             }
         }
     }
@@ -5214,6 +5555,12 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
+    logStoreGdsBatchGetTimeline(
+        "batch_get_into_multi_buffers", start_time, metadata_done_time,
+        first_gds_dispatch_delay_us, gds_transfer_us, keys.size(),
+        gds_key_count, gds_bytes, store_operation_token,
+        caller_interarrival_us, results);
+    client_->ObserveBatchGetLookup(lookup_observation);
     return results;
 }
 

@@ -337,6 +337,18 @@ class MasterClient {
     [[nodiscard]] tl::expected<void, ErrorCode> MountNoFSegment(
         const NoFSegment& segment);
 
+    [[nodiscard]] tl::expected<void, ErrorCode> MountGdsSsdSegment(
+        const GdsSsdSegment& segment);
+
+    [[nodiscard]] tl::expected<void, ErrorCode> RegisterGdsSsdAccessor(
+        const UUID& segment_id, const GdsSsdAccessor& accessor);
+
+    [[nodiscard]] tl::expected<void, ErrorCode> UnregisterGdsSsdAccessor(
+        const UUID& segment_id, const std::string& client_host);
+
+    [[nodiscard]] tl::expected<GdsSsdAccessor, ErrorCode> GetGdsSsdAccessor(
+        const UUID& segment_id, const std::string& client_host);
+
     /**
      * @brief Re-mount segments, invoked when the client is the first time to
      * connect to the master or the client Ping TTL is expired and need
@@ -386,6 +398,9 @@ class MasterClient {
     [[nodiscard]] tl::expected<std::vector<NoFSegment>, ErrorCode>
     GetAllNoFSegments();
 
+    [[nodiscard]] tl::expected<std::vector<GdsSsdSegment>, ErrorCode>
+    GetAllGdsSsdSegments();
+
     /**
      * @brief Gets all mounted NoF segments that match a segment name together
      * with their owner client ids.
@@ -410,10 +425,12 @@ class MasterClient {
 
     /**
      * @brief Pings master to check its availability
+     * @param host_id Stable host identity for host-local storage access
      * @return tl::expected<PingResponse, ErrorCode>
      * containing view version and client status
      */
-    [[nodiscard]] tl::expected<PingResponse, ErrorCode> Ping();
+    [[nodiscard]] tl::expected<PingResponse, ErrorCode> Ping(
+        const std::string& host_id = {});
 
     /**
      * @brief Mounts a local disk segment into the master.

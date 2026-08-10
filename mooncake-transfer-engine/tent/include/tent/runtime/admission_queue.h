@@ -24,6 +24,7 @@
 
 #include "tent/common/status.h"
 #include "tent/common/types.h"
+#include "tent/runtime/gds_operation_scheduler.h"
 
 namespace mooncake {
 namespace tent {
@@ -44,12 +45,26 @@ struct QueueLimits {
     size_t staging_byte_reserve{0};
 };
 
+struct QueueCapacity {
+    size_t owners{0};
+    size_t bytes{0};
+};
+
+struct QueuePhysicalPlan {
+    size_t physical_ios{1};
+    size_t physical_bytes{0};
+};
+
 struct QueueOwnerInput {
     // Absolute task id within the caller's Batch, not relative to this submit.
     size_t owner_task_id{0};
     std::vector<size_t> derived_task_ids;
     Request request{};
+    // Initial route resolved by TransferEngineImpl. Dispatch prioritization is
+    // scoped to GDS so unrelated transports retain FIFO behavior.
+    TransportType transport{UNSPEC};
     QueueOwnerKind kind{QueueOwnerKind::User};
+    QueuePhysicalPlan physical_plan{};
 };
 
 struct QueueSubmit {
@@ -63,7 +78,9 @@ struct QueueSubmit {
 // eventual TransferEngineImpl integration owns synchronization.
 class LocalTransferAdmissionQueue {
    public:
-    explicit LocalTransferAdmissionQueue(QueueLimits limits);
+    explicit LocalTransferAdmissionQueue(
+        QueueLimits limits,
+        GdsOperationSchedulerConfig gds_scheduler_config = {});
 
     LocalTransferAdmissionQueue(const LocalTransferAdmissionQueue&) = delete;
     LocalTransferAdmissionQueue& operator=(const LocalTransferAdmissionQueue&) =
@@ -78,7 +95,15 @@ class LocalTransferAdmissionQueue {
     std::vector<QueueOwnerId> pickForDispatch(size_t max_owners,
                                               size_t max_bytes);
 
+    std::vector<QueueOwnerId> pickForDispatch(size_t max_owners,
+                                              size_t max_bytes,
+                                              size_t max_gds_reads,
+                                              size_t max_gds_writes);
+
     Status complete(QueueOwnerId owner_id, TransferStatusEnum terminal_status);
+
+    Status complete(QueueOwnerId owner_id, size_t actual_transferred_bytes,
+                    TransferStatusEnum terminal_status);
 
     Status retireBatch(uint64_t batch_token);
 
@@ -86,11 +111,24 @@ class LocalTransferAdmissionQueue {
                         QueueOwnerId& owner_id) const;
 
     Status getPublicStatus(uint64_t batch_token, size_t public_task_id,
-                           TransferStatusEnum& status) const;
+                           TransferStatusEnum& status,
+                           size_t* actual_transferred_bytes = nullptr) const;
+
+    Status getGdsReservationTokens(QueueOwnerId owner_id,
+                                   size_t& tokens) const;
 
     size_t outstandingOwners() const;
 
     size_t outstandingBytes() const;
+
+    // Capacity currently available to one owner class. TransferEngineImpl
+    // uses this to stream a submit larger than the admission window through
+    // the bounded queue instead of rejecting the entire public batch.
+    QueueCapacity availableCapacity(QueueOwnerKind kind) const;
+
+    GdsOperationSchedulerSnapshot gdsSchedulerSnapshot() const;
+
+    Status setGdsContendedWriteTokens(size_t tokens);
 
    private:
     enum class QueueState {
@@ -102,9 +140,14 @@ class LocalTransferAdmissionQueue {
     struct QueueOwner {
         uint64_t batch_token{0};
         Request request{};
+        TransportType transport{UNSPEC};
         QueueOwnerKind kind{QueueOwnerKind::User};
+        QueuePhysicalPlan physical_plan{};
+        uint64_t gds_reservation_id{0};
+        size_t gds_reservation_tokens{0};
         QueueState state{QueueState::Queued};
         TransferStatusEnum terminal_status{TransferStatusEnum::PENDING};
+        size_t actual_transferred_bytes{0};
     };
 
     QueueLimits limits_;
@@ -117,6 +160,8 @@ class LocalTransferAdmissionQueue {
     size_t outstanding_bytes_{0};
     size_t outstanding_user_owners_{0};
     size_t outstanding_user_bytes_{0};
+    GdsOperationScheduler gds_scheduler_;
+    uint64_t gds_write_floor_missed_{0};
 };
 
 }  // namespace tent

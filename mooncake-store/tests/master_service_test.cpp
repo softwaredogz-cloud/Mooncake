@@ -1,4 +1,5 @@
 #include "master_service.h"
+#include "master_metric_manager.h"
 #include "rpc_service.h"
 
 #include <glog/logging.h>
@@ -152,6 +153,31 @@ class MasterServiceTest : public ::testing::Test {
         return segment;
     }
 #endif
+
+    GdsSsdSegment MakeGdsSsdSegment(
+        std::string name, size_t size,
+        const std::vector<std::pair<std::string, std::string>>& host_uris)
+        const {
+        GdsSsdSegment segment;
+        segment.id = generate_uuid();
+        segment.name = std::move(name);
+        segment.size = size;
+        segment.block_size = 4096;
+        segment.allocation_alignment = 4096;
+        segment.namespace_id = "namespace-" + segment.name;
+        for (const auto& [host, uri] : host_uris) {
+            GdsSsdAccessor accessor;
+            accessor.client_host = host;
+            accessor.segment_uri = uri;
+            accessor.namespace_id = segment.namespace_id;
+            accessor.size = segment.size;
+            accessor.block_size = segment.block_size;
+            accessor.allocation_alignment = segment.allocation_alignment;
+            accessor.alive = true;
+            segment.accessors.push_back(std::move(accessor));
+        }
+        return segment;
+    }
 
     MountedSegmentContext PrepareSimpleSegment(
         MasterService& service, std::string name = "test_segment",
@@ -637,7 +663,7 @@ TEST_F(MasterServiceTest, PutEndAllCompletesMemoryAndNoFReplicas) {
     ASSERT_TRUE(put_end_result.has_value());
 
     auto get_replica_result =
-        service_->GetReplicaList("test_key_all", "default");
+        service_->GetReplicaList(client_id, "test_key_all", "default");
     ASSERT_TRUE(get_replica_result.has_value());
 
     bool has_complete_memory = false;
@@ -676,7 +702,7 @@ TEST_F(MasterServiceTest, PutEndMemoryDoesNotCompleteNoFReplica) {
     ASSERT_TRUE(put_end_result.has_value());
 
     auto get_replica_result =
-        service_->GetReplicaList("test_key_split", "default");
+        service_->GetReplicaList(client_id, "test_key_split", "default");
     ASSERT_TRUE(get_replica_result.has_value());
     ASSERT_EQ(get_replica_result->replicas.size(), 1u);
     EXPECT_TRUE(get_replica_result->replicas[0].is_memory_replica());
@@ -687,7 +713,7 @@ TEST_F(MasterServiceTest, PutEndMemoryDoesNotCompleteNoFReplica) {
     ASSERT_TRUE(put_revoke_result.has_value());
 
     auto final_replica_result =
-        service_->GetReplicaList("test_key_split", "default");
+        service_->GetReplicaList(client_id, "test_key_split", "default");
     ASSERT_TRUE(final_replica_result.has_value());
     ASSERT_EQ(final_replica_result->replicas.size(), 1u);
     EXPECT_TRUE(final_replica_result->replicas[0].is_memory_replica());
@@ -710,6 +736,365 @@ TEST_F(MasterServiceTest, PutStartOnePlusOneAllowsSingleAllocatedReplica) {
     EXPECT_TRUE(put_start_result->front().is_memory_replica());
 }
 #endif
+
+TEST_F(MasterServiceTest, GdsSsdPutAllocatesDistinctPreferredSegments) {
+    MasterService service;
+    const UUID client_id = generate_uuid();
+    const std::string host = "gds-writer";
+    auto segment_a = MakeGdsSsdSegment(
+        "gds_pool_a", 64 * 1024,
+        {{host, "block:///dev/mooncake/gds_pool_a"}});
+    auto segment_b = MakeGdsSsdSegment(
+        "gds_pool_b", 64 * 1024,
+        {{host, "block:///dev/mooncake/gds_pool_b"}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment_a).has_value());
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment_b).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.gds_replica_num = 2;
+    config.host_id = host;
+    config.preferred_gds_segments = {segment_b.name, segment_a.name};
+
+    auto put_start =
+        service.PutStart(client_id, "gds_two_replicas", "default", 4096,
+                         config);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_EQ(put_start->size(), 2u);
+    ASSERT_TRUE((*put_start)[0].is_gds_ssd_replica());
+    ASSERT_TRUE((*put_start)[1].is_gds_ssd_replica());
+    EXPECT_EQ((*put_start)[0].get_gds_ssd_descriptor().segment_name,
+              segment_b.name);
+    EXPECT_EQ((*put_start)[1].get_gds_ssd_descriptor().segment_name,
+              segment_a.name);
+
+    ASSERT_TRUE(service.PutEnd(client_id, "gds_two_replicas", "default",
+                               ReplicaType::GDS_SSD)
+                    .has_value());
+    auto replicas =
+        service.GetReplicaList(client_id, "gds_two_replicas", "default");
+    ASSERT_TRUE(replicas.has_value());
+    ASSERT_EQ(replicas->replicas.size(), 2u);
+    EXPECT_TRUE(replicas->replicas[0].is_gds_ssd_replica());
+    EXPECT_TRUE(replicas->replicas[1].is_gds_ssd_replica());
+}
+
+TEST_F(MasterServiceTest, GdsSsdPutFailureRevokeAndRemoveReleaseAllocations) {
+    MasterService service;
+    const UUID client_id = generate_uuid();
+    const std::string host = "gds-rollback-writer";
+    auto segment = MakeGdsSsdSegment(
+        "gds_rollback_pool", 4096,
+        {{host, "block:///dev/mooncake/gds_rollback_pool"}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment).has_value());
+
+    ReplicateConfig two_replicas;
+    two_replicas.replica_num = 0;
+    two_replicas.gds_replica_num = 2;
+    two_replicas.host_id = host;
+
+    ReplicateConfig no_accessor = two_replicas;
+    no_accessor.gds_replica_num = 1;
+    no_accessor.host_id = "host-without-accessor";
+    auto inaccessible = service.PutStart(
+        client_id, "gds_no_accessor", "default", 4096, no_accessor);
+    ASSERT_FALSE(inaccessible.has_value());
+    EXPECT_EQ(inaccessible.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    auto failed = service.PutStart(client_id, "gds_partial_failure", "default",
+                                   4096, two_replicas);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto& metrics = MasterMetricManager::instance();
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 0);
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 0);
+
+    ReplicateConfig one_replica = two_replicas;
+    one_replica.gds_replica_num = 1;
+    auto after_rollback = service.PutStart(
+        client_id, "gds_after_rollback", "default", 4096, one_replica);
+    ASSERT_TRUE(after_rollback.has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 4096);
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 0);
+    ASSERT_TRUE(service.PutRevoke(client_id, "gds_after_rollback", "default",
+                                  ReplicaType::GDS_SSD)
+                    .has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 0);
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 0);
+
+    auto after_revoke = service.PutStart(
+        client_id, "gds_after_revoke", "default", 4096, one_replica);
+    ASSERT_TRUE(after_revoke.has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 4096);
+    ASSERT_TRUE(service.PutEnd(client_id, "gds_after_revoke", "default",
+                               ReplicaType::GDS_SSD)
+                    .has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 0);
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 4096);
+    ASSERT_TRUE(service.PutEnd(client_id, "gds_after_revoke", "default",
+                               ReplicaType::GDS_SSD)
+                    .has_value());
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 4096);
+    ASSERT_TRUE(
+        service.Remove("gds_after_revoke", "default", true).has_value());
+    EXPECT_EQ(metrics.get_segment_gds_used_size(segment.name), 0);
+
+    auto after_remove = service.PutStart(
+        client_id, "gds_after_remove", "default", 4096, one_replica);
+    ASSERT_TRUE(after_remove.has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 4096);
+    EXPECT_TRUE(service.PutRevoke(client_id, "gds_after_remove", "default",
+                                  ReplicaType::GDS_SSD)
+                    .has_value());
+    EXPECT_EQ(metrics.get_segment_gds_pending_size(segment.name), 0);
+}
+
+TEST_F(MasterServiceTest, GdsSsdPendingAllocationIsReleasedAfterTimeout) {
+    auto service_config = MasterServiceConfig::builder()
+                              .set_put_start_discard_timeout_sec(0)
+                              .set_put_start_release_timeout_sec(1)
+                              .build();
+    MasterService service(service_config);
+    const UUID client_id = generate_uuid();
+    const std::string host = "gds-timeout-writer";
+    auto segment = MakeGdsSsdSegment(
+        "gds_timeout_pool", 4096,
+        {{host, "block:///dev/mooncake/gds_timeout_pool"}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.gds_replica_num = 1;
+    config.host_id = host;
+    ASSERT_TRUE(service.PutStart(client_id, "gds_abandoned_put", "default",
+                                 4096, config)
+                    .has_value());
+
+    bool reclaimed = false;
+    WaitUntil(
+        [&] {
+            auto retry = service.PutStart(client_id, "gds_after_timeout",
+                                          "default", 4096, config);
+            if (!retry.has_value()) {
+                return false;
+            }
+            reclaimed = true;
+            return true;
+        },
+        std::chrono::milliseconds(4000), std::chrono::milliseconds(100));
+    ASSERT_TRUE(reclaimed);
+    auto abandoned =
+        service.GetReplicaList(client_id, "gds_abandoned_put", "default");
+    ASSERT_FALSE(abandoned.has_value());
+    EXPECT_EQ(abandoned.error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_TRUE(service.PutRevoke(client_id, "gds_after_timeout", "default",
+                                  ReplicaType::GDS_SSD)
+                    .has_value());
+}
+
+TEST_F(MasterServiceTest, GdsSsdGetResolvesAccessorForReaderHost) {
+    MasterService service;
+    const UUID writer_id = generate_uuid();
+    const UUID reader_id = generate_uuid();
+    const UUID inaccessible_reader_id = generate_uuid();
+    const std::string writer_host = "gds-writer-host";
+    const std::string reader_host = "gds-reader-host";
+    const std::string inaccessible_reader_host = "gds-reader-without-accessor";
+    const std::string writer_uri = "block:///dev/mooncake/writer-path";
+    const std::string reader_uri = "block:///dev/mooncake/reader-path";
+
+    auto reader_memory_segment =
+        MakeSegment("reader_host_identity", kDefaultSegmentBase,
+                    kDefaultSegmentSize, reader_host);
+    ASSERT_TRUE(
+        service.MountSegment(reader_memory_segment, reader_id).has_value());
+    auto inaccessible_reader_segment =
+        MakeSegment("inaccessible_reader_host_identity",
+                    kDefaultSegmentBase + kDefaultSegmentSize,
+                    kDefaultSegmentSize, inaccessible_reader_host);
+    ASSERT_TRUE(service
+                    .MountSegment(inaccessible_reader_segment,
+                                  inaccessible_reader_id)
+                    .has_value());
+
+    auto gds_segment = MakeGdsSsdSegment(
+        "gds_shared_pool", 64 * 1024,
+        {{writer_host, writer_uri}, {reader_host, reader_uri}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(gds_segment).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.gds_replica_num = 1;
+    config.host_id = writer_host;
+    auto put_start = service.PutStart(writer_id, "gds_shared_object",
+                                      "default", 4096, config);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_EQ(put_start->size(), 1u);
+    EXPECT_EQ(put_start->front().get_gds_ssd_descriptor().segment_uri,
+              writer_uri);
+    ASSERT_TRUE(service.PutEnd(writer_id, "gds_shared_object", "default",
+                               ReplicaType::GDS_SSD)
+                    .has_value());
+
+    auto reader_replicas =
+        service.GetReplicaList(reader_id, "gds_shared_object", "default");
+    ASSERT_TRUE(reader_replicas.has_value());
+    ASSERT_EQ(reader_replicas->replicas.size(), 1u);
+    EXPECT_EQ(reader_replicas->replicas[0]
+                  .get_gds_ssd_descriptor()
+                  .segment_uri,
+              reader_uri);
+    EXPECT_EQ(reader_replicas->replicas[0]
+                  .get_gds_ssd_descriptor()
+                  .offset,
+              put_start->front().get_gds_ssd_descriptor().offset);
+
+    const std::vector<std::string> batch_keys = {"gds_shared_object",
+                                                  "gds_missing_object"};
+    auto batch_replicas =
+        service.BatchGetReplicaList(reader_id, batch_keys, "default");
+    ASSERT_EQ(batch_replicas.size(), batch_keys.size());
+    ASSERT_TRUE(batch_replicas[0].has_value());
+    ASSERT_EQ(batch_replicas[0]->replicas.size(), 1u);
+    EXPECT_EQ(batch_replicas[0]
+                  ->replicas.front()
+                  .get_gds_ssd_descriptor()
+                  .segment_uri,
+              reader_uri);
+    ASSERT_FALSE(batch_replicas[1].has_value());
+    EXPECT_EQ(batch_replicas[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    auto inaccessible = service.GetReplicaList(
+        inaccessible_reader_id, "gds_shared_object", "default");
+    ASSERT_FALSE(inaccessible.has_value());
+    EXPECT_EQ(inaccessible.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    ASSERT_TRUE(service
+                    .UnregisterGdsSsdAccessor(gds_segment.id, reader_host)
+                    .has_value());
+    auto unavailable =
+        service.GetReplicaList(reader_id, "gds_shared_object", "default");
+    ASSERT_FALSE(unavailable.has_value());
+    EXPECT_EQ(unavailable.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+TEST_F(MasterServiceTest, GdsSsdGetOnlyReaderRegistersHostThroughPing) {
+    MasterService service;
+    const UUID writer_id = generate_uuid();
+    const UUID reader_id = generate_uuid();
+    const std::string writer_host = "gds-ping-writer";
+    const std::string reader_host = "gds-ping-reader";
+    const std::string reader_uri =
+        "block:///dev/mooncake/gds-ping-reader";
+
+    auto segment = MakeGdsSsdSegment(
+        "gds_ping_pool", 64 * 1024,
+        {{writer_host, "block:///dev/mooncake/gds-ping-writer"},
+         {reader_host, reader_uri}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.gds_replica_num = 1;
+    config.host_id = writer_host;
+    ASSERT_TRUE(service
+                    .PutStart(writer_id, "gds_ping_object", "default", 4096,
+                              config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    .PutEnd(writer_id, "gds_ping_object", "default",
+                            ReplicaType::GDS_SSD)
+                    .has_value());
+
+    auto before_ping =
+        service.GetReplicaList(reader_id, "gds_ping_object", "default");
+    ASSERT_FALSE(before_ping.has_value());
+    EXPECT_EQ(before_ping.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    ASSERT_TRUE(service.Ping(reader_id, reader_host).has_value());
+    auto after_ping =
+        service.GetReplicaList(reader_id, "gds_ping_object", "default");
+    ASSERT_TRUE(after_ping.has_value());
+    ASSERT_EQ(after_ping->replicas.size(), 1u);
+    EXPECT_EQ(after_ping->replicas.front()
+                  .get_gds_ssd_descriptor()
+                  .segment_uri,
+              reader_uri);
+
+    auto batch_after_ping = service.BatchGetReplicaList(
+        reader_id, {"gds_ping_object"}, "default");
+    ASSERT_EQ(batch_after_ping.size(), 1u);
+    ASSERT_TRUE(batch_after_ping.front().has_value());
+    ASSERT_EQ(batch_after_ping.front()->replicas.size(), 1u);
+    EXPECT_EQ(batch_after_ping.front()
+                  ->replicas.front()
+                  .get_gds_ssd_descriptor()
+                  .segment_uri,
+              reader_uri);
+}
+
+TEST_F(MasterServiceTest, GdsSsdLeaseProtectsOffsetUntilReaderExpires) {
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(500)
+                              .build();
+    MasterService service(service_config);
+    const UUID writer_id = generate_uuid();
+    const UUID reader_id = generate_uuid();
+    const std::string writer_host = "gds-lease-writer";
+    const std::string reader_host = "gds-lease-reader";
+
+    auto reader_memory_segment =
+        MakeSegment("gds_lease_reader_identity", kDefaultSegmentBase,
+                    kDefaultSegmentSize, reader_host);
+    ASSERT_TRUE(
+        service.MountSegment(reader_memory_segment, reader_id).has_value());
+
+    auto segment = MakeGdsSsdSegment(
+        "gds_lease_pool", 4096,
+        {{writer_host, "block:///dev/mooncake/gds_lease_writer"},
+         {reader_host, "block:///dev/mooncake/gds_lease_reader"}});
+    ASSERT_TRUE(service.MountGdsSsdSegment(segment).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.gds_replica_num = 1;
+    config.host_id = writer_host;
+    auto put = service.PutStart(writer_id, "gds_leased_object", "default",
+                                4096, config);
+    ASSERT_TRUE(put.has_value());
+    const uint64_t original_offset =
+        put->front().get_gds_ssd_descriptor().offset;
+    ASSERT_TRUE(service.PutEnd(writer_id, "gds_leased_object", "default",
+                               ReplicaType::GDS_SSD)
+                    .has_value());
+    ASSERT_TRUE(service
+                    .GetReplicaList(reader_id, "gds_leased_object", "default")
+                    .has_value());
+
+    auto protected_remove =
+        service.Remove("gds_leased_object", "default", false);
+    ASSERT_FALSE(protected_remove.has_value());
+    EXPECT_EQ(protected_remove.error(), ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_EQ(MasterMetricManager::instance().get_segment_gds_used_size(
+                  segment.name),
+              4096);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    ASSERT_TRUE(service.Remove("gds_leased_object", "default", false)
+                    .has_value());
+    EXPECT_EQ(MasterMetricManager::instance().get_segment_gds_used_size(
+                  segment.name),
+              0);
+
+    auto reused = service.PutStart(writer_id, "gds_reused_object", "default",
+                                   4096, config);
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_EQ(reused->front().get_gds_ssd_descriptor().offset,
+              original_offset);
+    EXPECT_TRUE(service.PutRevoke(writer_id, "gds_reused_object", "default",
+                                  ReplicaType::GDS_SSD)
+                    .has_value());
+}
 
 TEST_F(MasterServiceTest, PutStartGroupIdsValidation) {
     std::unique_ptr<MasterService> service_(new MasterService());
@@ -760,7 +1145,7 @@ TEST_F(MasterServiceTest, GroupedObjectRoutesKeyLevelLookupAndRemove) {
     auto exists = service_->ExistKey(key, "default");
     ASSERT_TRUE(exists.has_value());
     EXPECT_TRUE(exists.value());
-    EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
 
     ASSERT_TRUE(service_->Remove(key, "default", /*force=*/true).has_value());
     auto exists_after_remove = service_->ExistKey(key, "default");
@@ -805,12 +1190,12 @@ TEST_F(MasterServiceTest, GroupRoutingIsTenantScopedForSameUserKey) {
 
     EXPECT_TRUE(service_->ExistKey(key, tenant_a).value_or(false));
     EXPECT_TRUE(service_->ExistKey(key, tenant_b).value_or(false));
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
 
     ASSERT_TRUE(service_->Remove(key, tenant_a, /*force=*/true).has_value());
-    EXPECT_FALSE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_FALSE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
 }
 
 TEST_F(MasterServiceTest, BatchGetReplicaListPreservesOrderWithGroupedKeys) {
@@ -847,7 +1232,7 @@ TEST_F(MasterServiceTest, BatchGetReplicaListPreservesOrderWithGroupedKeys) {
 
     const std::vector<std::string> keys = {
         grouped_key_a, missing_key, ungrouped_key, grouped_key_b, pending_key};
-    auto results = service_->BatchGetReplicaList(keys, "default");
+    auto results = service_->BatchGetReplicaList(client_id, keys, "default");
 
     ASSERT_EQ(results.size(), keys.size());
     ASSERT_TRUE(results[0].has_value());
@@ -887,9 +1272,12 @@ TEST_F(MasterServiceTest, BatchGetReplicaListKeepsTenantIsolation) {
     ASSERT_TRUE(service_->PutEnd(client_id, key, tenant_b, ReplicaType::MEMORY)
                     .has_value());
 
-    auto tenant_a_results = service_->BatchGetReplicaList({key}, tenant_a);
-    auto tenant_b_results = service_->BatchGetReplicaList({key}, tenant_b);
-    auto default_results = service_->BatchGetReplicaList({key}, "default");
+    auto tenant_a_results =
+        service_->BatchGetReplicaList(client_id, {key}, tenant_a);
+    auto tenant_b_results =
+        service_->BatchGetReplicaList(client_id, {key}, tenant_b);
+    auto default_results =
+        service_->BatchGetReplicaList(client_id, {key}, "default");
 
     ASSERT_EQ(tenant_a_results.size(), 1u);
     ASSERT_EQ(tenant_b_results.size(), 1u);
@@ -1021,7 +1409,7 @@ TEST_F(MasterServiceTest,
               1);
     EXPECT_EQ(std::count(put_end_success.begin(), put_end_success.end(), 1), 1);
     EXPECT_EQ(service_->GetKeyCount(), 1u);
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_id).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_id).has_value());
 }
 
 TEST_F(MasterServiceTest,
@@ -1090,7 +1478,7 @@ TEST_F(MasterServiceTest,
               1);
     EXPECT_EQ(std::count(put_end_success.begin(), put_end_success.end(), 1), 1);
     EXPECT_EQ(service_->GetKeyCount(), 1u);
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_id).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_id).has_value());
 }
 
 TEST_F(MasterServiceTest, ExpiredGroupedPutCanBeReplacedByUngroupedPut) {
@@ -1143,7 +1531,7 @@ TEST_F(MasterServiceTest, BatchRemoveUnregistersGroupedRoute) {
     ReplicateConfig ungrouped_config;
     ungrouped_config.replica_num = 1;
     PutCompletedObject(*service_, client_id, key, ungrouped_config);
-    EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
 }
 
 TEST_F(MasterServiceTest, RemoveByRegexUnregistersGroupedRoute) {
@@ -1167,7 +1555,7 @@ TEST_F(MasterServiceTest, RemoveByRegexUnregistersGroupedRoute) {
     ReplicateConfig ungrouped_config;
     ungrouped_config.replica_num = 1;
     PutCompletedObject(*service_, client_id, key, ungrouped_config);
-    EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
 }
 
 TEST_F(MasterServiceTest, GroupedLeaseRefreshNearExpiryProtectsCurrentMembers) {
@@ -1205,6 +1593,68 @@ TEST_F(MasterServiceTest, GroupedLeaseRefreshNearExpiryProtectsCurrentMembers) {
 
     EXPECT_TRUE(service_->Remove(key_a, "default", /*force=*/true).has_value());
     EXPECT_TRUE(service_->Remove(key_b, "default", /*force=*/true).has_value());
+}
+
+TEST_F(MasterServiceTest,
+       RepeatedBatchGetLeaseExpiresAfterLastRefresh) {
+    constexpr uint64_t kLeaseTtlMs = 100;
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(kLeaseTtlMs)
+                              .build();
+    auto service = std::make_unique<MasterService>(service_config);
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
+    const UUID client_id = generate_uuid();
+    const std::string key = "batch_get_bounded_lease_key";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    PutCompletedObject(*service, client_id, key, config);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    auto refreshed =
+        service->BatchGetReplicaList(client_id, {key}, "default");
+    ASSERT_EQ(refreshed.size(), 1u);
+    ASSERT_TRUE(refreshed.front().has_value());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    auto protected_remove = service->Remove(key, "default");
+    ASSERT_FALSE(protected_remove.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_HAS_LEASE, protected_remove.error());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+    EXPECT_TRUE(service->Remove(key, "default").has_value());
+}
+
+TEST_F(MasterServiceTest,
+       BatchGetGroupedLeaseRefreshAmplifiesToCurrentMembersOnly) {
+    constexpr uint64_t kLeaseTtlMs = 100;
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(kLeaseTtlMs)
+                              .build();
+    auto service = std::make_unique<MasterService>(service_config);
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
+    const UUID client_id = generate_uuid();
+    const std::string key_a = "batch_get_group_lease_a";
+    const std::string key_b = "batch_get_group_lease_b";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.group_ids =
+        std::vector<std::string>{FindGroupIdOnDifferentShard(key_a)};
+    PutCompletedObject(*service, client_id, key_a, config);
+    PutCompletedObject(*service, client_id, key_b, config);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    auto refreshed =
+        service->BatchGetReplicaList(client_id, {key_a}, "default");
+    ASSERT_EQ(refreshed.size(), 1u);
+    ASSERT_TRUE(refreshed.front().has_value());
+
+    auto amplified_remove = service->Remove(key_b, "default");
+    ASSERT_FALSE(amplified_remove.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_HAS_LEASE, amplified_remove.error());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    EXPECT_TRUE(service->Remove(key_a, "default").has_value());
+    EXPECT_TRUE(service->Remove(key_b, "default").has_value());
 }
 
 TEST_F(MasterServiceTest,
@@ -1262,7 +1712,7 @@ TEST_F(MasterServiceTest, RemoveGroupedMemberPreservesOtherMembers) {
     auto removed_exists = service_->ExistKey(key_a, "default");
     ASSERT_TRUE(removed_exists.has_value());
     EXPECT_FALSE(removed_exists.value());
-    EXPECT_TRUE(service_->GetReplicaList(key_b, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key_b, "default").has_value());
 
     ASSERT_TRUE(service_->Remove(key_b, "default", /*force=*/true).has_value());
     auto group_empty = service_->ExistKey(key_b, "default");
@@ -1292,7 +1742,7 @@ TEST_F(MasterServiceTest, UpsertPreservesGroupMembership) {
     ASSERT_TRUE(
         service_->UpsertEnd(client_id, key, "default", ReplicaType::MEMORY)
             .has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
 
     ReplicateConfig different_group_config;
     different_group_config.replica_num = 1;
@@ -1358,7 +1808,7 @@ TEST_F(MasterServiceTest, UpsertRejectsExistingUngroupedToGrouped) {
     ASSERT_FALSE(upsert_start.has_value());
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, upsert_start.error());
 
-    EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
 }
 
 TEST_F(MasterServiceTest,
@@ -1435,9 +1885,9 @@ TEST_F(MasterServiceTest,
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         EXPECT_TRUE(
-            service_->GetReplicaList(leased_key_a, "default").has_value());
+            service_->GetReplicaList(client_id, leased_key_a, "default").has_value());
         EXPECT_TRUE(
-            service_->GetReplicaList(leased_key_b, "default").has_value());
+            service_->GetReplicaList(client_id, leased_key_b, "default").has_value());
     }
 }
 
@@ -1477,7 +1927,7 @@ TEST_F(MasterServiceTest, GroupedEvictionSkipsUnsafeMembersAndEvictsSafePeers) {
 
     EXPECT_FALSE(service_->ExistKey(safe_key, "default").value_or(true));
     EXPECT_TRUE(
-        service_->GetReplicaList(hard_pinned_key, "default").has_value());
+        service_->GetReplicaList(client_id, hard_pinned_key, "default").has_value());
     EXPECT_TRUE(service_->Remove(hard_pinned_key, "default", /*force=*/true)
                     .has_value());
 }
@@ -1514,7 +1964,7 @@ TEST_F(MasterServiceTest, BatchUpsertStartMixedGroupIdsPreservesOrder) {
     }
 
     for (const auto& key : keys) {
-        EXPECT_TRUE(service_->GetReplicaList(key, "default").has_value());
+        EXPECT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
     }
 
     ReplicateConfig invalid_config = config;
@@ -1563,8 +2013,13 @@ TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
         ASSERT_TRUE(result.has_value());
     }
 
-    for (const auto& key : keys) {
-        EXPECT_TRUE(service_.GetReplicaList(key, "default").has_value());
+    auto get_results =
+        service_.BatchGetReplicaList(client_id, keys, "default");
+    ASSERT_EQ(get_results.size(), keys.size());
+    for (const auto& result : get_results) {
+        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_EQ(result->replicas.size(), 1u);
+        EXPECT_TRUE(result->replicas.front().is_memory_replica());
     }
 
     ReplicateConfig invalid_config = config;
@@ -1607,7 +2062,7 @@ TEST_F(MasterServiceTest, PutStartEndFlow) {
     EXPECT_EQ(ReplicaStatus::PROCESSING, replica_list[0].status);
 
     // During put, Get/Remove should fail
-    auto get_replica_result = service_->GetReplicaList(key, "default");
+    auto get_replica_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_replica_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, get_replica_result.error());
     auto remove_result = service_->Remove(key, "default");
@@ -1632,7 +2087,7 @@ TEST_F(MasterServiceTest, PutStartEndFlow) {
     EXPECT_TRUE(put_end_result.has_value());
 
     // Verify replica list after PutEnd
-    auto final_get_result = service_->GetReplicaList(key, "default");
+    auto final_get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(final_get_result.has_value());
     replica_list = final_get_result.value().replicas;
     EXPECT_EQ(1, replica_list.size());
@@ -1660,17 +2115,17 @@ TEST_F(MasterServiceTest, TenantPutGetRemoveIsolatesSameUserKey) {
     ASSERT_TRUE(service_->PutEnd(client_id, key, tenant_b, ReplicaType::MEMORY)
                     .has_value());
 
-    EXPECT_FALSE(service_->GetReplicaList(key, "default").has_value());
+    EXPECT_FALSE(service_->GetReplicaList(client_id, key, "default").has_value());
     EXPECT_FALSE(service_->ExistKey(key, "default").value());
     EXPECT_TRUE(service_->ExistKey(key, tenant_a).value());
     EXPECT_TRUE(service_->ExistKey(key, tenant_b).value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
     EXPECT_EQ(service_->GetKeyCount(), 2u);
 
     ASSERT_TRUE(service_->Remove(key, tenant_a, /*force=*/true).has_value());
-    EXPECT_FALSE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_FALSE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
     EXPECT_EQ(service_->GetKeyCount(), 1u);
 }
 
@@ -1708,16 +2163,16 @@ TEST_F(MasterServiceTest, RegexOperationsAreTenantScoped) {
         service_->RemoveByRegex("^regex_shared", "default", /*force=*/true);
     ASSERT_TRUE(remove_default.has_value());
     EXPECT_EQ(remove_default.value(), 1);
-    EXPECT_FALSE(service_->GetReplicaList(key, "default").has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_FALSE(service_->GetReplicaList(client_id, key, "default").has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
 
     auto remove_tenant_a =
         service_->RemoveByRegex("^regex_shared", tenant_a, /*force=*/true);
     ASSERT_TRUE(remove_tenant_a.has_value());
     EXPECT_EQ(remove_tenant_a.value(), 1);
-    EXPECT_FALSE(service_->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_TRUE(service_->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_FALSE(service_->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_TRUE(service_->GetReplicaList(client_id, key, tenant_b).has_value());
 }
 
 TEST_F(MasterServiceTest, TenantBatchUpsertAndRevokeAreScoped) {
@@ -1759,9 +2214,9 @@ TEST_F(MasterServiceTest, TenantBatchUpsertAndRevokeAreScoped) {
     }
 
     for (const auto& key : keys) {
-        EXPECT_FALSE(svc->GetReplicaList(key, "default").has_value());
-        EXPECT_TRUE(svc->GetReplicaList(key, tenant_a).has_value());
-        EXPECT_TRUE(svc->GetReplicaList(key, tenant_b).has_value());
+        EXPECT_FALSE(svc->GetReplicaList(client_id, key, "default").has_value());
+        EXPECT_TRUE(svc->GetReplicaList(client_id, key, tenant_a).has_value());
+        EXPECT_TRUE(svc->GetReplicaList(client_id, key, tenant_b).has_value());
     }
 
     const std::string revoke_key = "tenant_batch_upsert_revoke_key";
@@ -1771,7 +2226,7 @@ TEST_F(MasterServiceTest, TenantBatchUpsertAndRevokeAreScoped) {
     ASSERT_TRUE(
         svc->UpsertRevoke(client_id, revoke_key, tenant_a, ReplicaType::MEMORY)
             .has_value());
-    EXPECT_FALSE(svc->GetReplicaList(revoke_key, tenant_a).has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, revoke_key, tenant_a).has_value());
 }
 
 TEST_F(MasterServiceTest, TenantBatchRemoveAndRemoveAllAreScoped) {
@@ -1805,16 +2260,16 @@ TEST_F(MasterServiceTest, TenantBatchRemoveAndRemoveAllAreScoped) {
     auto remove_a = svc->BatchRemove({shared_key}, tenant_a, /*force=*/true);
     ASSERT_EQ(remove_a.size(), 1u);
     ASSERT_TRUE(remove_a[0].has_value());
-    EXPECT_FALSE(svc->GetReplicaList(shared_key, tenant_a).has_value());
-    EXPECT_TRUE(svc->GetReplicaList(shared_key, "default").has_value());
-    EXPECT_TRUE(svc->GetReplicaList(shared_key, tenant_b).has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, shared_key, tenant_a).has_value());
+    EXPECT_TRUE(svc->GetReplicaList(client_id, shared_key, "default").has_value());
+    EXPECT_TRUE(svc->GetReplicaList(client_id, shared_key, tenant_b).has_value());
 
     EXPECT_EQ(svc->RemoveAll(tenant_b, /*force=*/true), 1);
-    EXPECT_FALSE(svc->GetReplicaList(shared_key, tenant_b).has_value());
-    EXPECT_TRUE(svc->GetReplicaList(shared_key, "default").has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, shared_key, tenant_b).has_value());
+    EXPECT_TRUE(svc->GetReplicaList(client_id, shared_key, "default").has_value());
 
     EXPECT_EQ(svc->RemoveAll(/*force=*/true), 1);
-    EXPECT_FALSE(svc->GetReplicaList(shared_key, "default").has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, shared_key, "default").has_value());
 }
 
 TEST_F(MasterServiceTest, LegacyRemoveAllRemovesAllTenants) {
@@ -1843,9 +2298,9 @@ TEST_F(MasterServiceTest, LegacyRemoveAllRemovesAllTenants) {
         svc->PutEnd(client_id, key, tenant_b, ReplicaType::MEMORY).has_value());
 
     EXPECT_EQ(svc->RemoveAll(/*force=*/true), 3);
-    EXPECT_FALSE(svc->GetReplicaList(key, "default").has_value());
-    EXPECT_FALSE(svc->GetReplicaList(key, tenant_a).has_value());
-    EXPECT_FALSE(svc->GetReplicaList(key, tenant_b).has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, key, "default").has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, key, tenant_a).has_value());
+    EXPECT_FALSE(svc->GetReplicaList(client_id, key, tenant_b).has_value());
     EXPECT_EQ(svc->RemoveAll(/*force=*/true), 0);
 }
 
@@ -2153,7 +2608,7 @@ TEST_F(MasterServiceTest, RandomPutStartEndFlow) {
     EXPECT_FALSE(replica_list.empty());
     EXPECT_EQ(ReplicaStatus::PROCESSING, replica_list[0].status);
     // During put, Get/Remove should fail
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, get_result.error());
     auto remove_result = service_->Remove(key, "default");
@@ -2164,7 +2619,7 @@ TEST_F(MasterServiceTest, RandomPutStartEndFlow) {
         service_->PutEnd(client_id, key, "default", ReplicaType::MEMORY);
     EXPECT_TRUE(put_end_result.has_value());
     // Verify replica list after PutEnd
-    auto get_result2 = service_->GetReplicaList(key, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result2.has_value());
     replica_list = get_result2.value().replicas;
     EXPECT_EQ(random_number, replica_list.size());
@@ -2181,7 +2636,7 @@ TEST_F(MasterServiceTest, GetReplicaListByRegex) {
     std::unique_ptr<MasterService> service_(new MasterService(service_config));
     const UUID client_id = generate_uuid();
     // Test getting non-existent key
-    auto get_result = service_->GetReplicaList(".*non_existent.*", "default");
+    auto get_result = service_->GetReplicaList(client_id, ".*non_existent.*", "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
 
@@ -2357,7 +2812,7 @@ TEST_F(MasterServiceTest, GetReplicaList) {
     std::unique_ptr<MasterService> service_(new MasterService());
     const UUID client_id = generate_uuid();
     // Test getting non-existent key
-    auto get_result = service_->GetReplicaList("non_existent", "default");
+    auto get_result = service_->GetReplicaList(client_id, "non_existent", "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
 
@@ -2375,7 +2830,7 @@ TEST_F(MasterServiceTest, GetReplicaList) {
     ASSERT_TRUE(put_end_result.has_value());
 
     // Test getting existing key
-    auto get_result2 = service_->GetReplicaList(key, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result2.has_value());
     auto replica_list_local = get_result2.value().replicas;
     EXPECT_FALSE(replica_list_local.empty());
@@ -2402,7 +2857,7 @@ TEST_F(MasterServiceTest, RemoveObject) {
     EXPECT_TRUE(remove_result.has_value());
 
     // Verify object is removed
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
 
@@ -2437,7 +2892,7 @@ TEST_F(MasterServiceTest, RandomRemoveObject) {
         EXPECT_TRUE(remove_result.has_value());
 
         // Verify object is removed
-        auto get_result = service_->GetReplicaList(key, "default");
+        auto get_result = service_->GetReplicaList(client_id, key, "default");
         EXPECT_FALSE(get_result.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
     }
@@ -2554,7 +3009,7 @@ TEST_F(MasterServiceTest, CopyStart) {
     // Test Case 6: CopyEnd, should success and the object now has 3 replicas.
     auto copy_end_result = service_->CopyEnd(client_id, key, "default");
     EXPECT_TRUE(copy_end_result.has_value());
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(3, get_result.value().replicas.size());
 
@@ -2589,7 +3044,7 @@ TEST_F(MasterServiceTest, CopyStart) {
     // End the copy operation to clean up state
     copy_end_result = service_->CopyEnd(client_id, key, "default");
     EXPECT_TRUE(copy_end_result.has_value());
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(4, get_result.value().replicas.size());
 
@@ -2687,7 +3142,7 @@ TEST_F(MasterServiceTest, CopyEnd) {
     EXPECT_TRUE(copy_end_result.has_value());
 
     // Verify we now have 2 replicas
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(2, get_result.value().replicas.size());
 
@@ -2706,7 +3161,7 @@ TEST_F(MasterServiceTest, CopyEnd) {
     copy_end_result = service_->CopyEnd(client_id, key, "default");
     EXPECT_FALSE(copy_end_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_GONE, copy_end_result.error());
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     auto& replicas = get_result.value().replicas;
     EXPECT_EQ(1, replicas.size());
@@ -2729,7 +3184,7 @@ TEST_F(MasterServiceTest, CopyEnd) {
     copy_end_result = service_->CopyEnd(client_id, key, "default");
     EXPECT_FALSE(copy_end_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_GONE, copy_end_result.error());
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     replicas = get_result.value().replicas;
     EXPECT_EQ(1, replicas.size());
@@ -2800,7 +3255,7 @@ TEST_F(MasterServiceTest, CopyRevoke) {
     EXPECT_TRUE(copy_revoke_result.has_value());
 
     // Verify we still have 1 replica (the copy was revoked)
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(1, get_result.value().replicas.size());
 
@@ -2821,7 +3276,7 @@ TEST_F(MasterServiceTest, CopyRevoke) {
     EXPECT_TRUE(copy_revoke_result.has_value());
 
     // Verify the object has been removed.
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
 }
 
@@ -2915,7 +3370,7 @@ TEST_F(MasterServiceTest, MoveStart) {
     auto move_end_result = service_->MoveEnd(client_id, key, "default");
     EXPECT_TRUE(move_end_result.has_value());
 
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     auto& replicas = get_result.value().replicas;
     EXPECT_EQ(2, replicas.size());
@@ -2953,7 +3408,7 @@ TEST_F(MasterServiceTest, MoveStart) {
     EXPECT_TRUE(move_end_result.has_value());
 
     // Now the object should have only 1 replica on segment_3.
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     replicas = get_result.value().replicas;
     EXPECT_EQ(1, replicas.size());
@@ -3027,7 +3482,7 @@ TEST_F(MasterServiceTest, MoveEnd) {
     EXPECT_TRUE(move_end_result.has_value());
 
     // Verify we still have 1 replica (the move was successful)
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(1, get_result.value().replicas.size());
 
@@ -3109,7 +3564,7 @@ TEST_F(MasterServiceTest, MoveRevoke) {
     EXPECT_TRUE(move_revoke_result.has_value());
 
     // Verify we still have 1 replica (the move was revoked)
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_TRUE(get_result.has_value());
     auto& replicas = get_result.value().replicas;
     EXPECT_EQ(1, replicas.size());
@@ -3133,7 +3588,7 @@ TEST_F(MasterServiceTest, MoveRevoke) {
     EXPECT_TRUE(move_revoke_result.has_value());
 
     // The object should be erased as there is no replica left.
-    get_result = service_->GetReplicaList(key, "default");
+    get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
 }
 
@@ -3562,7 +4017,7 @@ TEST_F(MasterServiceTest, SingleSliceMultiReplicaFlow) {
     }
 
     // Test GetReplicaList during processing (should fail)
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, get_result.error());
 
@@ -3572,7 +4027,7 @@ TEST_F(MasterServiceTest, SingleSliceMultiReplicaFlow) {
     ASSERT_TRUE(put_end_result.has_value());
 
     // Test GetReplicaList after completion
-    auto get_result2 = service_->GetReplicaList(key, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result2.has_value());
     auto retrieved_replicas = get_result2.value().replicas;
     ASSERT_EQ(num_replicas, retrieved_replicas.size());
@@ -3613,7 +4068,7 @@ TEST_F(MasterServiceTest, CleanupStaleHandlesTest) {
     ASSERT_TRUE(put_end_result.has_value());
 
     // Verify object exists
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result.has_value());
     auto retrieved_replicas = get_result.value().replicas;
     ASSERT_EQ(1, retrieved_replicas.size());
@@ -3624,7 +4079,7 @@ TEST_F(MasterServiceTest, CleanupStaleHandlesTest) {
 
     // Try to get the object - it should be automatically removed since the
     // replica is invalid
-    auto get_result2 = service_->GetReplicaList(key, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result2.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result2.error());
 
@@ -3642,7 +4097,7 @@ TEST_F(MasterServiceTest, CleanupStaleHandlesTest) {
     ASSERT_TRUE(put_end_result2.has_value());
 
     // Verify we can get it
-    auto get_result3 = service_->GetReplicaList(key2, "default");
+    auto get_result3 = service_->GetReplicaList(client_id, key2, "default");
     ASSERT_TRUE(get_result3.has_value());
 
     // Unmount the segment
@@ -3768,7 +4223,7 @@ TEST_F(MasterServiceTest, ConcurrentReadAndRemoveAll) {
         readers.emplace_back([&]() {
             for (int j = 0; j < num_objects; ++j) {
                 std::string key = "pre_key_" + std::to_string(j);
-                auto get_result = service_->GetReplicaList(key, "default");
+                auto get_result = service_->GetReplicaList(client_id, key, "default");
                 if (get_result.has_value()) {
                     success_reads++;
                 }
@@ -3809,7 +4264,7 @@ TEST_F(MasterServiceTest, ConcurrentReadAndRemoveAll) {
     // Verify all objects were removed
     for (int i = 0; i < num_objects; ++i) {
         std::string key = "pre_key_" + std::to_string(i);
-        auto get_result = service_->GetReplicaList(key, "default");
+        auto get_result = service_->GetReplicaList(client_id, key, "default");
         EXPECT_FALSE(get_result.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
     }
@@ -3863,7 +4318,7 @@ TEST_F(MasterServiceTest, ConcurrentRemoveAllOperations) {
     // Verify all objects were removed
     for (int i = 0; i < num_objects; ++i) {
         std::string key = "pre_key_" + std::to_string(i);
-        auto get_result = service_->GetReplicaList(key, "default");
+        auto get_result = service_->GetReplicaList(client_id, key, "default");
         EXPECT_FALSE(get_result.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
     }
@@ -3900,12 +4355,12 @@ TEST_F(MasterServiceTest, UnmountSegmentImmediateCleanup) {
     // Umount will remove all objects in the segment, include the key1
     ASSERT_EQ(1, service_->GetKeyCount());
     // Verify objects in segment1 is gone
-    auto get_result1 = service_->GetReplicaList(key1, "default");
+    auto get_result1 = service_->GetReplicaList(client_id, key1, "default");
     ASSERT_FALSE(get_result1.has_value());
     ASSERT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result1.error());
 
     // Verify objects in segment2 is still there
-    auto get_result2 = service_->GetReplicaList(key2, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key2, "default");
     ASSERT_TRUE(get_result2.has_value());
 
     // Verify put key1 will put into segment2 rather than segment1
@@ -3916,7 +4371,7 @@ TEST_F(MasterServiceTest, UnmountSegmentImmediateCleanup) {
     auto put_end_result =
         service_->PutEnd(client_id, key1, "default", ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result.has_value());
-    auto get_result3 = service_->GetReplicaList(key1, "default");
+    auto get_result3 = service_->GetReplicaList(client_id, key1, "default");
     ASSERT_TRUE(get_result3.has_value());
     auto retrieved = get_result3.value();
     ASSERT_EQ(replica_list[0]
@@ -3956,7 +4411,7 @@ TEST_F(MasterServiceTest, ReadableAfterPartialUnmountWithReplication) {
                     .has_value());
 
     // Verify two replicas exist and they are on distinct segments
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result.has_value());
     auto replicas = get_result.value().replicas;
     ASSERT_EQ(2u, replicas.size());
@@ -3974,7 +4429,7 @@ TEST_F(MasterServiceTest, ReadableAfterPartialUnmountWithReplication) {
     ASSERT_TRUE(service_->UnmountSegment(segment1.id, client_id).has_value());
 
     // Key should still be readable via the remaining replica
-    auto get_after_unmount = service_->GetReplicaList(key, "default");
+    auto get_after_unmount = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_after_unmount.has_value())
         << "Object should remain accessible with surviving replica";
 }
@@ -4024,7 +4479,7 @@ TEST_F(MasterServiceTest, UnmountSegmentPerformance) {
 
     // Verify all keys are gone
     for (const auto& key : keys) {
-        auto get_result = service_->GetReplicaList(key, "default");
+        auto get_result = service_->GetReplicaList(client_id, key, "default");
         EXPECT_FALSE(get_result.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
     }
@@ -4095,7 +4550,7 @@ TEST_F(MasterServiceTest, RemoveLeasedObject) {
     auto put_end_result3 =
         service_->PutEnd(client_id, key, "default", ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result3.has_value());
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result.has_value());
     auto remove_result5 = service_->Remove(key, "default");
     EXPECT_FALSE(remove_result5.has_value());
@@ -4111,10 +4566,10 @@ TEST_F(MasterServiceTest, RemoveLeasedObject) {
     auto put_end_result4 =
         service_->PutEnd(client_id, key, "default", ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result4.has_value());
-    auto get_result2 = service_->GetReplicaList(key, "default");
+    auto get_result2 = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result2.has_value());
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
-    auto get_result3 = service_->GetReplicaList(key, "default");
+    auto get_result3 = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result3.has_value());
     auto remove_result7 = service_->Remove(key, "default");
     EXPECT_FALSE(remove_result7.has_value());
@@ -4124,7 +4579,7 @@ TEST_F(MasterServiceTest, RemoveLeasedObject) {
     EXPECT_TRUE(remove_result8.has_value());
 
     // Verify object is removed
-    auto get_result4 = service_->GetReplicaList(key, "default");
+    auto get_result4 = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result4.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result4.error());
 }
@@ -4241,7 +4696,7 @@ TEST_F(MasterServiceTest, TryEvictLeasedObject) {
                                                    ReplicaType::MEMORY);
             ASSERT_TRUE(put_end_result.has_value());
             // the object is leased
-            auto get_result = service_->GetReplicaList(key, "default");
+            auto get_result = service_->GetReplicaList(client_id, key, "default");
             ASSERT_TRUE(get_result.has_value());
             leased_keys.push_back(key);
             success_puts++;
@@ -4255,7 +4710,7 @@ TEST_F(MasterServiceTest, TryEvictLeasedObject) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     // All leased objects should be accessible
     for (const auto& key : leased_keys) {
-        auto get_result = service_->GetReplicaList(key, "default");
+        auto get_result = service_->GetReplicaList(client_id, key, "default");
         ASSERT_TRUE(get_result.has_value());
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
@@ -4373,7 +4828,7 @@ TEST_F(MasterServiceTest, SoftPinObjectsNotEvictedBeforeOtherObjects) {
         for (int i = 0; i < 2; i++) {
             std::string pin_key = "pin_key" + std::to_string(i);
             ASSERT_TRUE(
-                service_->GetReplicaList(pin_key, "default").has_value());
+                service_->GetReplicaList(client_id, pin_key, "default").has_value());
         }
 
         // wait for the lease to expire
@@ -4480,7 +4935,7 @@ TEST_F(MasterServiceTest, SoftPinExtendedOnGet) {
         for (int i = 0; i < 2; i++) {
             std::string pin_key = "pin_key" + std::to_string(i);
             ASSERT_TRUE(
-                service_->GetReplicaList(pin_key, "default").has_value());
+                service_->GetReplicaList(client_id, pin_key, "default").has_value());
         }
 
         // Fill the segment to trigger eviction
@@ -4510,7 +4965,7 @@ TEST_F(MasterServiceTest, SoftPinExtendedOnGet) {
         for (int i = 0; i < 2; i++) {
             std::string pin_key = "pin_key" + std::to_string(i);
             ASSERT_TRUE(
-                service_->GetReplicaList(pin_key, "default").has_value());
+                service_->GetReplicaList(client_id, pin_key, "default").has_value());
         }
 
         // wait for the lease to expire
@@ -4565,7 +5020,7 @@ TEST_F(MasterServiceTest, SoftPinObjectsNotAllowEvict) {
     ASSERT_LE(success_keys.size(), 17);
     // All soft pinned objects should be accessible
     for (const auto& key : success_keys) {
-        ASSERT_TRUE(service_->GetReplicaList(key, "default").has_value());
+        ASSERT_TRUE(service_->GetReplicaList(client_id, key, "default").has_value());
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
     service_->RemoveAll();
@@ -4812,6 +5267,24 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
     ASSERT_TRUE(
         service_.PutEnd(client_id, default_only_key, ReplicaType::MEMORY)
             .has_value());
+
+    auto tenant_get =
+        service_.GetReplicaList(client_id, tenant_key_a, tenant_id);
+    ASSERT_TRUE(tenant_get.has_value());
+    ASSERT_EQ(tenant_get->replicas.size(), 1u);
+    EXPECT_TRUE(tenant_get->replicas.front().is_memory_replica());
+
+    const std::vector<std::string> get_keys = {tenant_key_a,
+                                                default_only_key, missing_key};
+    auto tenant_get_batch =
+        service_.BatchGetReplicaList(client_id, get_keys, tenant_id);
+    ASSERT_EQ(tenant_get_batch.size(), get_keys.size());
+    ASSERT_TRUE(tenant_get_batch[0].has_value());
+    ASSERT_EQ(tenant_get_batch[0]->replicas.size(), 1u);
+    ASSERT_FALSE(tenant_get_batch[1].has_value());
+    EXPECT_EQ(tenant_get_batch[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_FALSE(tenant_get_batch[2].has_value());
+    EXPECT_EQ(tenant_get_batch[2].error(), ErrorCode::OBJECT_NOT_FOUND);
 
     auto& metrics = MasterMetricManager::instance();
     const auto base_requests = metrics.get_batch_exist_key_requests();
@@ -5164,7 +5637,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     EXPECT_TRUE(put_end_result.has_value());
 
     // Protect key_1 from eviction.
-    auto get_result = service_->GetReplicaList(key_1, "default");
+    auto get_result = service_->GetReplicaList(client_id, key_1, "default");
     EXPECT_TRUE(get_result.has_value());
 
     // Put key_2, should fail because the key_1 occupied 12MB (6MB processing,
@@ -5183,7 +5656,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
             EXPECT_TRUE(result.has_value());
         }
         // Protect key_1 from eviction.
-        auto get_result = service_->GetReplicaList(key_1, "default");
+        auto get_result = service_->GetReplicaList(client_id, key_1, "default");
         EXPECT_TRUE(get_result.has_value());
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
@@ -5206,7 +5679,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
             EXPECT_TRUE(result.has_value());
         }
         // Protect key_1 from eviction.
-        auto get_result = service_->GetReplicaList(key_1, "default");
+        auto get_result = service_->GetReplicaList(client_id, key_1, "default");
         EXPECT_TRUE(get_result.has_value());
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
@@ -5477,7 +5950,7 @@ TEST_F(MasterServiceTest, BatchReplicaClearWithLeaseActive) {
     ASSERT_TRUE(put_end_result.has_value());
 
     // Grant a lease by calling GetReplicaList (similar to normal usage)
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(get_result.has_value());
 
     // Try to clear immediately (lease should still be active)
@@ -6278,7 +6751,8 @@ TEST_F(MasterServiceTest, DrainJobSchedulesMoveTaskAndConvergesToDrained) {
     ASSERT_TRUE(segment_status.has_value());
     EXPECT_EQ(segment_status.value(), SegmentStatus::DRAINED);
 
-    auto replicas = service_->GetReplicaList(key, "default");
+    auto replicas =
+        service_->GetReplicaList(put_client_id, key, "default");
     ASSERT_TRUE(replicas.has_value());
     std::unordered_set<std::string> segment_names;
     for (const auto& replica : replicas->replicas) {
@@ -6431,7 +6905,7 @@ TEST_F(MasterServiceTest, ForceRemoveLeasedObject) {
     EXPECT_TRUE(remove_result_force.has_value());
 
     // Verify object is removed
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
 }
@@ -6567,7 +7041,7 @@ TEST_F(MasterServiceTest, UpsertNewKey) {
     EXPECT_EQ(ReplicaStatus::PROCESSING, replicas[0].status);
 
     // During upsert, GetReplicaList should return not ready
-    auto get_result = service_->GetReplicaList(key, "default");
+    auto get_result = service_->GetReplicaList(client_id, key, "default");
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, get_result.error());
 
@@ -6577,7 +7051,7 @@ TEST_F(MasterServiceTest, UpsertNewKey) {
     ASSERT_TRUE(end_result.has_value());
 
     // Verify replica is COMPLETE
-    auto final_result = service_->GetReplicaList(key, "default");
+    auto final_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(final_result.has_value());
     EXPECT_EQ(1, final_result.value().replicas.size());
     EXPECT_EQ(ReplicaStatus::COMPLETE, final_result.value().replicas[0].status);
@@ -6626,7 +7100,7 @@ TEST_F(MasterServiceTest, UpsertSameSize) {
     ASSERT_TRUE(end_result.has_value());
 
     // Verify replica is COMPLETE again
-    auto final_result = service_->GetReplicaList(key, "default");
+    auto final_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(final_result.has_value());
     EXPECT_EQ(ReplicaStatus::COMPLETE, final_result.value().replicas[0].status);
 }
@@ -6711,7 +7185,7 @@ TEST_F(MasterServiceTest, UpsertDifferentSize) {
     ASSERT_TRUE(end_result.has_value());
 
     // Verify the object is complete
-    auto final_result = service_->GetReplicaList(key, "default");
+    auto final_result = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(final_result.has_value());
     EXPECT_EQ(ReplicaStatus::COMPLETE, final_result.value().replicas[0].status);
 }
@@ -6793,7 +7267,7 @@ TEST_F(MasterServiceTest, UpsertPreemptsInProgressPut) {
     ASSERT_TRUE(upsert_end.has_value());
 
     // Verify final state
-    auto final_result = service_->GetReplicaList(key, "default");
+    auto final_result = service_->GetReplicaList(client_b, key, "default");
     ASSERT_TRUE(final_result.has_value());
     EXPECT_EQ(ReplicaStatus::COMPLETE, final_result.value().replicas[0].status);
 }
@@ -6925,7 +7399,7 @@ TEST_F(MasterServiceTest, UpsertPreemptsInProgressUpsert) {
     ASSERT_TRUE(upsert_b.has_value());
 
     // Key should be unreadable now (all replicas are PROCESSING)
-    auto get_mid = service_->GetReplicaList(key, "default");
+    auto get_mid = service_->GetReplicaList(client_b, key, "default");
     EXPECT_FALSE(get_mid.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, get_mid.error());
 
@@ -6946,7 +7420,7 @@ TEST_F(MasterServiceTest, UpsertPreemptsInProgressUpsert) {
     ASSERT_TRUE(end_c.has_value());
 
     // Final verification
-    auto final_result = service_->GetReplicaList(key, "default");
+    auto final_result = service_->GetReplicaList(client_c, key, "default");
     ASSERT_TRUE(final_result.has_value());
     EXPECT_EQ(1, final_result.value().replicas.size());
     EXPECT_EQ(ReplicaStatus::COMPLETE, final_result.value().replicas[0].status);
@@ -7044,7 +7518,7 @@ TEST_F(MasterServiceTest, HardPinObjectNotEvicted) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl + 500));
 
     // Hard-pinned object must still be there
-    auto get_result = service_->GetReplicaList("pinned_model", "default");
+    auto get_result = service_->GetReplicaList(client_id, "pinned_model", "default");
     ASSERT_TRUE(get_result.has_value())
         << "Hard-pinned object was evicted, but it should never be";
 
@@ -7127,7 +7601,7 @@ TEST_F(MasterServiceTest, HardPinWithSoftPinEvictionOrder) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl + 500));
 
     // Hard-pinned always survives
-    ASSERT_TRUE(service_->GetReplicaList("hard_pinned", "default").has_value())
+    ASSERT_TRUE(service_->GetReplicaList(client_id, "hard_pinned", "default").has_value())
         << "Hard-pinned object was evicted";
 
     std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
@@ -7169,8 +7643,8 @@ TEST_F(MasterServiceTest, HardPinDefaultIsFalse) {
             .has_value());
 
     // Both should exist
-    ASSERT_TRUE(service_->GetReplicaList("normal_key", "default").has_value());
-    ASSERT_TRUE(service_->GetReplicaList("hp_key", "default").has_value());
+    ASSERT_TRUE(service_->GetReplicaList(client_id, "normal_key", "default").has_value());
+    ASSERT_TRUE(service_->GetReplicaList(client_id, "hp_key", "default").has_value());
 
     service_->RemoveAll();
 }
@@ -7375,7 +7849,7 @@ TEST_F(MasterServiceTest, GracefulUnmountSegment_PreventAllocation) {
 
     // Existing replicas on the graceful segment should remain readable during
     // the grace window.
-    auto existing_replicas = service_->GetReplicaList(key, "default");
+    auto existing_replicas = service_->GetReplicaList(client_id, key, "default");
     ASSERT_TRUE(existing_replicas.has_value());
     ASSERT_EQ(existing_replicas->replicas.size(), 1u);
     EXPECT_EQ(existing_replicas->replicas[0]

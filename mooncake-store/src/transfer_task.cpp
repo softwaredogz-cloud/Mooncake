@@ -8,8 +8,11 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include "device/accelerator_registry.h"
 #include "transfer_engine.h"
@@ -150,6 +153,25 @@ static void nvmf_io_complete(void* ctx, const struct spdk_nvme_cpl* cpl) {
 }
 #endif
 namespace mooncake {
+namespace {
+
+// Matches mooncake::tent::TransportType::GDS. TransferRequest keeps the hint as
+// an int so the Store layer can avoid depending directly on TENT headers.
+constexpr int kTentGdsTransportHint = 5;
+
+bool IsAligned(uint64_t value, uint64_t alignment) {
+    return alignment != 0 && value % alignment == 0;
+}
+
+bool CheckedAdd(uint64_t lhs, uint64_t rhs, uint64_t& out) {
+    if (lhs > std::numeric_limits<uint64_t>::max() - rhs) {
+        return false;
+    }
+    out = lhs + rhs;
+    return true;
+}
+
+}  // namespace
 
 #ifdef USE_NOF
 SpdkNofQos::SpdkNofQos(uint32_t block_size) {
@@ -782,13 +804,18 @@ void TransferEngineOperationState::check_task_status() {
     // All tasks have reached a terminal state.
     ErrorCode ec = ErrorCode::OK;
     if (!failed_task_ids.empty()) {
+        constexpr size_t kMaxLoggedFailedTaskIds = 16;
         std::ostringstream oss;
-        for (size_t j = 0; j < failed_task_ids.size(); ++j) {
+        const size_t logged_count =
+            std::min(failed_task_ids.size(), kMaxLoggedFailedTaskIds);
+        for (size_t j = 0; j < logged_count; ++j) {
             if (j > 0) oss << ", ";
             oss << failed_task_ids[j];
         }
+        if (failed_task_ids.size() > logged_count) oss << ", ...";
         LOG(ERROR) << "Batch " << batch_id_
-                   << " completed with task failures: task_ids=[" << oss.str()
+                   << " completed with task failures: failed_count="
+                   << failed_task_ids.size() << ", task_ids=[" << oss.str()
                    << "]";
         ec = ErrorCode::TRANSFER_FAIL;
     }
@@ -809,6 +836,10 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
             << static_cast<int>(error_code);
     result_.emplace(error_code);
+    if (completion_callback_) {
+        completion_callback_(error_code);
+        completion_callback_ = {};
+    }
 }
 
 void TransferEngineOperationState::wait_for_completion() {
@@ -896,6 +927,13 @@ void TransferEngineOperationState::wait_for_completion() {
         // Continue polling
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
+        // check_task_status() drives transport progress, but spinning here
+        // without yielding consumes a full CPU core per store request and
+        // increases contention with GDS completion/dispatch workers. Release
+        // the state lock and use a short backoff; GDS I/O latency is much
+        // larger than this interval.
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 #endif
 }
@@ -935,7 +973,8 @@ TransferSubmitter::TransferSubmitter(TransferEngine& engine,
                                      std::shared_ptr<StorageBackend>& backend,
                                      const std::string& local_hostname,
                                      TransferMetric* transfer_metric,
-                                     int numa_socket_id)
+                                     int numa_socket_id,
+                                     GdsTransferMetric* gds_transfer_metric)
     : engine_(engine),
       local_endpoint_(engine.getLocalIpAndPort()),
       memcpy_pool_(std::make_unique<MemcpyWorkerPool>()),
@@ -944,7 +983,8 @@ TransferSubmitter::TransferSubmitter(TransferEngine& engine,
 #endif
       fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
       local_hostname_(local_hostname),
-      transfer_metric_(transfer_metric) {
+      transfer_metric_(transfer_metric),
+      gds_transfer_metric_(gds_transfer_metric) {
     // Read MC_STORE_MEMCPY environment variable.
     // When not set, auto-detect based on transport type:
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
@@ -1023,6 +1063,8 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         LOG(ERROR) << "NoF transfer requested while USE_NOF is disabled";
         return std::nullopt;
 #endif
+    } else if (replica.is_gds_ssd_replica()) {
+        future = submitGdsSsdOperation(replica, slices, op_code);
     } else {
         future = submitFileReadOperation(replica, slices, op_code);
     }
@@ -1161,7 +1203,8 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperation(
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
-    std::vector<TransferRequest>& requests) {
+    std::vector<TransferRequest>& requests,
+    TransferEngineOperationState::CompletionCallback completion_callback) {
     // Allocate batch ID
     const size_t batch_size = requests.size();
     BatchID batch_id = engine_.allocateBatchID(batch_size);
@@ -1174,7 +1217,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     Status s = engine_.submitTransfer(batch_id, requests);
     if (!s.ok()) {
         LOG(ERROR) << "Failed to submit all transfers, error code is "
-                   << s.code();
+                   << s.code() << ", detail=" << s.message();
         // Note: batch_id will be freed by TransferEngineOperationState
         // destructor if we create the state object, otherwise we need to free
         // it here
@@ -1190,7 +1233,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     // Create state with transfer engine context - no polling thread
     // needed
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        engine_, batch_id, batch_size, std::move(completion_callback));
 
     return TransferFuture(state);
 }
@@ -1327,6 +1370,317 @@ std::optional<TransferFuture> TransferSubmitter::submitSpdkNofOperation(
     return TransferFuture(state);
 }
 #endif
+
+std::optional<TransferFuture> TransferSubmitter::submitGdsSsdOperation(
+    const Replica::Descriptor& replica, const std::vector<Slice>& slices,
+    TransferRequest::OpCode op_code) {
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto metric_operation = op_code == TransferRequest::READ
+                                      ? GdsTransferOperation::kRead
+                                      : GdsTransferOperation::kWrite;
+    const uint64_t requested_bytes =
+        replica.get_gds_ssd_descriptor().object_size;
+    auto* const metric = gds_transfer_metric_;
+    auto observe = [metric, metric_operation, requested_bytes,
+                    start_time](bool success) {
+        if (metric) {
+            metric->Observe(metric_operation, success, requested_bytes,
+                            elapsed_us_since(start_time));
+        }
+    };
+
+    if (!engine_.isUsingTent()) {
+        LOG(ERROR) << "GDS SSD transfer requires the TENT transfer engine";
+        observe(false);
+        return std::nullopt;
+    }
+
+    const auto& descriptor = replica.get_gds_ssd_descriptor();
+    std::vector<TransferRequest> requests;
+    if (!buildGdsSsdTransferRequests(descriptor, slices, op_code, requests)) {
+        observe(false);
+        return std::nullopt;
+    }
+
+    SegmentHandle seg = engine_.openSegment(descriptor.segment_uri);
+    if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+        LOG(ERROR) << "Failed to open GDS SSD segment uri='"
+                   << descriptor.segment_uri << "'";
+        observe(false);
+        return std::nullopt;
+    }
+    for (auto& request : requests) {
+        request.target_id = seg;
+    }
+    auto future = submitTransfer(
+        requests, [observe](ErrorCode error_code) {
+            observe(error_code == ErrorCode::OK);
+        });
+    if (!future.has_value()) {
+        observe(false);
+    }
+    return future;
+}
+
+std::optional<TransferFuture> TransferSubmitter::submitGdsSsdBatch(
+    const std::vector<Replica::Descriptor>& replicas,
+    const std::vector<std::vector<Slice>>& all_slices,
+    TransferRequest::OpCode op_code) {
+    if (replicas.empty() || replicas.size() != all_slices.size()) {
+        LOG(ERROR) << "Invalid GDS SSD batch: replicas=" << replicas.size()
+                   << ", slice_groups=" << all_slices.size();
+        return std::nullopt;
+    }
+    if (!engine_.isUsingTent()) {
+        LOG(ERROR) << "GDS SSD batch transfer requires the TENT transfer engine";
+        return std::nullopt;
+    }
+
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto metric_operation = op_code == TransferRequest::READ
+                                      ? GdsTransferOperation::kRead
+                                      : GdsTransferOperation::kWrite;
+    std::vector<uint64_t> metric_bytes;
+    metric_bytes.reserve(replicas.size());
+
+    std::unordered_map<std::string, SegmentHandle> opened_segments;
+    std::vector<TransferRequest> requests;
+    for (size_t i = 0; i < replicas.size(); ++i) {
+        if (!replicas[i].is_gds_ssd_replica()) {
+            LOG(ERROR) << "Non-GDS replica in GDS SSD batch at index " << i;
+            return std::nullopt;
+        }
+
+        const auto& descriptor = replicas[i].get_gds_ssd_descriptor();
+        std::vector<TransferRequest> replica_requests;
+        if (!buildGdsSsdTransferRequests(descriptor, all_slices[i], op_code,
+                                         replica_requests)) {
+            return std::nullopt;
+        }
+
+        auto [segment_it, inserted] = opened_segments.try_emplace(
+            descriptor.segment_uri, static_cast<SegmentHandle>(0));
+        if (inserted) {
+            segment_it->second = engine_.openSegment(descriptor.segment_uri);
+            if (segment_it->second ==
+                static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+                LOG(ERROR) << "Failed to open GDS SSD segment uri='"
+                           << descriptor.segment_uri << "'";
+                return std::nullopt;
+            }
+        }
+        for (auto& request : replica_requests) {
+            request.target_id = segment_it->second;
+            requests.emplace_back(std::move(request));
+        }
+        metric_bytes.push_back(descriptor.object_size);
+    }
+
+    auto* const metric = gds_transfer_metric_;
+    auto observe_all = [metric, metric_operation,
+                        metric_bytes = std::move(metric_bytes),
+                        start_time](ErrorCode error_code) {
+        if (!metric) return;
+        const bool success = error_code == ErrorCode::OK;
+        const uint64_t elapsed_us = elapsed_us_since(start_time);
+        for (uint64_t bytes : metric_bytes) {
+            metric->Observe(metric_operation, success, bytes, elapsed_us);
+        }
+    };
+
+    auto future = submitTransfer(requests, observe_all);
+    if (!future.has_value()) observe_all(ErrorCode::TRANSFER_FAIL);
+    return future;
+}
+
+bool TransferSubmitter::buildGdsSsdTransferRequests(
+    const GdsSsdDescriptor& descriptor, const std::vector<Slice>& slices,
+    TransferRequest::OpCode op_code, std::vector<TransferRequest>& requests) {
+    requests.clear();
+    const uint64_t alignment = descriptor.allocation_alignment;
+    if (descriptor.segment_name.empty() ||
+        descriptor.segment_uri.rfind("block://", 0) != 0 ||
+        descriptor.segment_uri == "block://" || descriptor.object_size == 0 ||
+        descriptor.block_size == 0 || alignment == 0 ||
+        alignment % descriptor.block_size != 0) {
+        LOG(ERROR) << "Invalid GDS SSD descriptor: segment_uri='"
+                   << descriptor.segment_uri
+                   << "', object_size=" << descriptor.object_size
+                   << ", block_size=" << descriptor.block_size
+                   << ", allocation_alignment=" << alignment;
+        return false;
+    }
+    if (op_code != TransferRequest::READ &&
+        op_code != TransferRequest::WRITE) {
+        LOG(ERROR) << "Invalid GDS SSD opcode: "
+                   << static_cast<int>(op_code);
+        return false;
+    }
+    if (!IsAligned(descriptor.offset, alignment) ||
+        !IsAligned(descriptor.object_size, alignment)) {
+        LOG(ERROR) << "Unaligned GDS SSD descriptor: segment_name="
+                   << descriptor.segment_name
+                   << ", offset=" << descriptor.offset
+                   << ", object_size=" << descriptor.object_size
+                   << ", alignment=" << alignment;
+        return false;
+    }
+
+    uint64_t replica_end = 0;
+    if (!CheckedAdd(descriptor.offset, descriptor.object_size, replica_end)) {
+        LOG(ERROR) << "GDS SSD descriptor range overflows: segment_name="
+                   << descriptor.segment_name
+                   << ", offset=" << descriptor.offset
+                   << ", object_size=" << descriptor.object_size;
+        return false;
+    }
+
+    std::vector<Slice> coalesced_slices;
+    coalesced_slices.reserve(slices.size());
+    std::vector<std::pair<uint64_t, uint64_t>> source_ranges;
+    source_ranges.reserve(slices.size());
+    const size_t max_coalesced_size =
+        static_cast<size_t>(kMaxSliceSize + 16);
+    uint64_t slices_size = 0;
+    for (const auto& slice : slices) {
+        if (slice.size == 0) {
+            LOG(ERROR) << "GDS SSD transfer got a zero-length slice";
+            requests.clear();
+            return false;
+        }
+        if (slice.ptr == nullptr) {
+            LOG(ERROR) << "GDS SSD transfer got a null slice pointer";
+            requests.clear();
+            return false;
+        }
+        const auto source_address = static_cast<uint64_t>(
+            reinterpret_cast<std::uintptr_t>(slice.ptr));
+        uint64_t source_end = 0;
+        if (!CheckedAdd(source_address, static_cast<uint64_t>(slice.size),
+                        source_end)) {
+            LOG(ERROR) << "GDS SSD source range overflows: ptr=" << slice.ptr
+                       << ", slice_size=" << slice.size;
+            requests.clear();
+            return false;
+        }
+        source_ranges.emplace_back(source_address, source_end);
+
+        uint64_t next_size = 0;
+        if (!CheckedAdd(slices_size, static_cast<uint64_t>(slice.size),
+                        next_size) ||
+            next_size > descriptor.object_size) {
+            LOG(ERROR) << "GDS SSD transfer range exceeds object: segment_name="
+                       << descriptor.segment_name
+                       << ", logical_offset=" << slices_size
+                       << ", slice_size=" << slice.size
+                       << ", object_size=" << descriptor.object_size;
+            requests.clear();
+            return false;
+        }
+        slices_size = next_size;
+
+        if (!coalesced_slices.empty()) {
+            auto& previous = coalesced_slices.back();
+            const auto previous_address = static_cast<uint64_t>(
+                reinterpret_cast<std::uintptr_t>(previous.ptr));
+            uint64_t previous_end = 0;
+            if (!CheckedAdd(previous_address,
+                            static_cast<uint64_t>(previous.size),
+                            previous_end)) {
+                requests.clear();
+                return false;
+            }
+            if (previous_end == source_address) {
+                if (slice.size >
+                    std::numeric_limits<size_t>::max() - previous.size) {
+                    LOG(ERROR) << "GDS SSD coalesced slice size overflows";
+                    requests.clear();
+                    return false;
+                }
+                const size_t combined_size = previous.size + slice.size;
+                if (combined_size <= max_coalesced_size) {
+                    previous.size = combined_size;
+                    continue;
+                }
+            }
+        }
+        coalesced_slices.emplace_back(slice);
+    }
+
+    std::sort(source_ranges.begin(), source_ranges.end());
+    for (size_t index = 1; index < source_ranges.size(); ++index) {
+        if (source_ranges[index].first < source_ranges[index - 1].second) {
+            LOG(ERROR) << "GDS SSD slices overlap: range=["
+                       << source_ranges[index].first << ", "
+                       << source_ranges[index].second
+                       << "), previous_range=["
+                       << source_ranges[index - 1].first << ", "
+                       << source_ranges[index - 1].second << ")";
+            requests.clear();
+            return false;
+        }
+    }
+
+    LOG_EVERY_N(INFO, 256)
+        << "GDS SSD slice coalescing: input_slices=" << slices.size()
+        << ", coalesced_slices=" << coalesced_slices.size()
+        << ", object_size=" << descriptor.object_size;
+
+    if (slices_size != descriptor.object_size) {
+        LOG(ERROR) << "GDS SSD transfer size mismatch: segment_name="
+                   << descriptor.segment_name
+                   << ", slices_size=" << slices_size
+                   << ", object_size=" << descriptor.object_size;
+        requests.clear();
+        return false;
+    }
+
+    requests.reserve(coalesced_slices.size());
+    uint64_t logical_offset = 0;
+    for (const auto& slice : coalesced_slices) {
+        if (!IsAligned(static_cast<uint64_t>(slice.size), alignment)) {
+            LOG(ERROR)
+                << "Unaligned GDS SSD coalesced slice length: segment_name="
+                << descriptor.segment_name << ", ptr=" << slice.ptr
+                << ", slice_size=" << slice.size
+                << ", alignment=" << alignment;
+            requests.clear();
+            return false;
+        }
+
+        uint64_t target_offset = 0;
+        uint64_t target_end = 0;
+        if (!CheckedAdd(descriptor.offset, logical_offset, target_offset) ||
+            !CheckedAdd(target_offset, static_cast<uint64_t>(slice.size),
+                        target_end) ||
+            !IsAligned(target_offset, alignment) ||
+            target_offset >= replica_end || target_end > replica_end) {
+            LOG(ERROR) << "Invalid GDS SSD target offset: segment_name="
+                       << descriptor.segment_name
+                       << ", target_offset=" << target_offset
+                       << ", replica_end=" << replica_end
+                       << ", alignment=" << alignment;
+            requests.clear();
+            return false;
+        }
+
+        TransferRequest request;
+        request.opcode = op_code;
+        request.source = static_cast<char*>(slice.ptr);
+        request.target_id = 0;
+        request.target_offset = target_offset;
+        request.length = slice.size;
+        request.transport_hint = kTentGdsTransportHint;
+        requests.emplace_back(request);
+        logical_offset += slice.size;
+    }
+
+    if (requests.empty()) {
+        LOG(ERROR) << "GDS SSD transfer has no requests";
+        return false;
+    }
+    return true;
+}
 
 std::optional<TransferFuture> TransferSubmitter::submitFileReadOperation(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
